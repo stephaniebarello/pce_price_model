@@ -1,0 +1,19 @@
+streamlit>=1.32
+pandas>=2.0
+numpy>=1.24
+plotly>=5.18
+statsmodels>=0.14
+scipy>=1.10
+ruptures>=1.1
+statsforecast>=1.7
+mlforecast>=0.12
+neuralforecast>=1.7
+utilsforecast>=0.1
+lightgbm>=4.0
+torch>=2.0
+
+# macOS note: lightgbm also needs the libomp.dylib shared library at runtime.
+# It is NOT pip-installable. In a conda env run:
+#   conda install -c conda-forge llvm-openmp
+# or with Homebrew:
+#   brew install libomp
