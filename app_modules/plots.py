@@ -40,7 +40,7 @@ def plot_single_forecast(
             x=list(test_y_log.index), y=list(test_y_log.values),
             mode="lines+markers", name="Test (actual, log)",
             line=dict(color=_MODEL_COLORS["Actual"], width=2, dash="dot"),
-            marker=dict(size=8),
+            marker=dict(size=6),
         ))
     if not _empty_series(fitted_log):
         fig.add_trace(go.Scatter(
@@ -54,7 +54,7 @@ def plot_single_forecast(
             x=list(forecast_log.index), y=list(forecast_log.values),
             mode="lines+markers", name="Forecast (log)",
             line=dict(color="#ff7f0e", width=2, dash="dash"),
-            marker=dict(size=10, symbol="diamond"),
+            marker=dict(size=7),
         ))
     fig.update_layout(
         title=title,
@@ -84,7 +84,7 @@ def plot_horse_race(
             x=list(test_y_log.index), y=list(test_y_log.values),
             mode="lines+markers", name="Test (actual)",
             line=dict(color=_MODEL_COLORS["Actual"], width=2, dash="dot"),
-            marker=dict(size=8),
+            marker=dict(size=6),
         ))
     for out in outputs:
         color = _MODEL_COLORS.get(out.method, "#888")
@@ -100,7 +100,7 @@ def plot_horse_race(
                 x=list(out.forecast_log.index), y=list(out.forecast_log.values),
                 mode="lines+markers", name=out.method,
                 line=dict(color=color, width=2, dash="dash"),
-                marker=dict(size=9), legendgroup=out.method,
+                marker=dict(size=7), legendgroup=out.method,
             ))
     fig.update_layout(
         title=title,
