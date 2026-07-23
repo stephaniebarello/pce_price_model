@@ -57,6 +57,43 @@ Limitations, which belong in any writeup:
 - OLS/ARDL stay conditional on the actual PCE path at every origin.
 - Skill at h=1–2 says little about the 10-year projection.
 
+## Why Theta is kept despite losing to the benchmark
+
+Theta beats the naive random walk on only 32 of 78 series (41%) and has a
+slightly worse pooled RMSE (0.0739 vs 0.0719). It is retained deliberately.
+
+Theta won the M3 Competition (Assimakopoulos & Nikolopoulos, 2000) and is a
+standard reference method; annual series were well represented in both M3 and
+M4, so there is no grounds to exclude it for this data frequency. Dropping a
+recognised benchmark *because* it scored badly would invite exactly the
+cherry-picking criticism the naive benchmark exists to prevent.
+
+The result is also explainable, which makes it worth reporting. Hyndman & Billah
+(2003) showed the classic Theta method is equivalent to simple exponential
+smoothing with drift — which, on a strongly trending and highly persistent price
+index, is close to a random walk with drift. The data bears this out; across all
+28,680 rolling forecasts, correlation of each method's errors with the naive
+benchmark's:
+
+| method | error correlation with naive |
+|---|---|
+| Theta | **0.989** |
+| AutoETS | 0.851 |
+| AutoARIMA | 0.724 |
+| OLS | 0.705 |
+| ARDL | **0.584** |
+
+The median gap between a Theta and a naive forecast is 0.0065 log points against
+a typical annual move of 0.0262 — roughly a quarter of one year's price change.
+Theta cannot beat the benchmark because it is very nearly making the same
+forecast, with extra estimation noise on top.
+
+ARDL sits at the other end: the lowest error correlation of any method, i.e. the
+only one contributing genuinely different information rather than a smarter
+smoother. Taken together this is the headline finding — **on persistent annual
+price indices, better univariate extrapolation buys almost nothing; the gains
+come from outside information** (the exogenous PCE path and the break dummies).
+
 ## The PCE path used by OLS and ARDL
 
 Both structural models take aggregate `log pce` as an exogenous regressor, so
