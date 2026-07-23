@@ -172,12 +172,75 @@ def plot_rolling_over_time(df: pd.DataFrame, title: str, shock_start: int = 2020
     return fig
 
 
+def plot_summary_medians(summary: pd.DataFrame, title: str) -> go.Figure:
+    """Horizontal bars of median RMSE across series, best at the top."""
+    d = summary.sort_values("Median RMSE", ascending=False)
+    fig = go.Figure(go.Bar(
+        x=list(d["Median RMSE"]),
+        y=list(d["Method"]),
+        orientation="h",
+        marker_color=[_MODEL_COLORS.get(m, "#888") for m in d["Method"]],
+        text=[f"{v:.4f}" for v in d["Median RMSE"]],
+        textposition="outside",
+    ))
+    fig.update_layout(
+        title=title,
+        xaxis_title="Median RMSE across series (log space) — lower is better",
+        yaxis_title="",
+        template="plotly_white",
+        height=380,
+        margin=dict(r=80),
+    )
+    return fig
+
+
+def plot_head_to_head(matrix: pd.DataFrame, title: str) -> go.Figure:
+    """Heatmap of pairwise win rates: row method beats column method X% of series.
+
+    Diverging scale centred on 50 so a coin-flip reads as neutral and genuine
+    dominance stands out in either direction.
+    """
+    fig = go.Figure(go.Heatmap(
+        z=matrix.values.astype(float),
+        x=list(matrix.columns),
+        y=list(matrix.index),
+        colorscale="RdBu",
+        zmid=50, zmin=0, zmax=100,
+        colorbar=dict(title="row wins %"),
+        hovertemplate="%{y} beats %{x} on %{z:.0f}% of series<extra></extra>",
+        text=[[("" if pd.isna(v) else f"{v:.0f}") for v in row] for row in matrix.values],
+        texttemplate="%{text}",
+    ))
+    fig.update_layout(
+        title=title,
+        template="plotly_white",
+        height=460,
+        xaxis=dict(title="...loses to", side="bottom"),
+        yaxis=dict(title="winner...", autorange="reversed"),
+    )
+    return fig
+
+
+# Reference trends: muted, marker-less, distinct dash patterns so they read as
+# context rather than as another competing forecast.
+_TREND_STYLE = {
+    "Full-sample trend": dict(color="#444444", dash="dot", width=1.6),
+    "Post-1980 trend":   dict(color="#8c6d31", dash="longdashdot", width=1.6),
+}
+
+
 def plot_long_forecast(
     full_history_log: pd.Series,
     projections: dict[str, pd.Series],
     title: str,
+    trend_lines: dict[str, pd.Series] | None = None,
 ) -> go.Figure:
-    """History + one dashed projection line per model (10-year true forecast)."""
+    """History + one dashed projection line per model (10-year true forecast).
+
+    ``trend_lines`` are log-linear reference trends drawn across history and the
+    projection window, without markers, to show where a constant-growth
+    extrapolation would land.
+    """
     fig = go.Figure()
     fig.add_trace(go.Scatter(
         x=list(full_history_log.index), y=list(full_history_log.values),
@@ -195,6 +258,19 @@ def plot_long_forecast(
             text=f"end of history ({last_x.year})",
             showarrow=False, font=dict(size=10, color="#666"),
         )
+    # Reference trends first, so model paths draw on top of them.
+    for name, tl in (trend_lines or {}).items():
+        if _empty_series(tl):
+            continue
+        style = _TREND_STYLE.get(name, dict(color="#777", dash="dot", width=1.5))
+        fig.add_trace(go.Scatter(
+            x=list(tl.index), y=list(tl.values),
+            mode="lines", name=name,
+            line=dict(**style),
+            opacity=0.9,
+            hovertemplate=f"{name}: %{{y:.3f}}<extra></extra>",
+        ))
+
     for name, fc in projections.items():
         if _empty_series(fc):
             continue

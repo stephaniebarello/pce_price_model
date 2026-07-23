@@ -43,12 +43,25 @@ from app_modules.rolling_eval import (
     DEFAULT_MIN_TRAIN,
     SHOCK_START,
 )
+from app_modules.trends import fit_log_trend, annual_growth_pct
+from app_modules.summary_eval import (
+    evaluate_series_set,
+    summary_table,
+    head_to_head,
+    pair_records,
+    vs_benchmark,
+    era_table,
+    BASIS_FIXED,
+    BASIS_ROLLING,
+)
 from app_modules.plots import (
     plot_single_forecast,
     plot_horse_race,
     plot_long_forecast,
     plot_rolling_by_era,
     plot_rolling_over_time,
+    plot_summary_medians,
+    plot_head_to_head,
 )
 
 
@@ -76,23 +89,52 @@ with st.sidebar:
     st.header("Configuration")
     mode = st.radio(
         "Mode",
-        options=["Single Model", "Horse Race", "Rolling Evaluation"],
+        options=["Single Model", "Horse Race", "Rolling Evaluation", "Summary (all series)"],
         help=(
             "Single Model fits one method. Horse Race fits all methods on the "
             "fixed 2024–25 split. Rolling Evaluation replays history across many "
-            "origins for a far more reliable ranking."
+            "origins for one series. Summary aggregates across every series."
         ),
     )
 
     series_options = available_series()
     default_idx = series_options.index("New motor vehicles (55)") if "New motor vehicles (55)" in series_options else 0
-    series_name = st.selectbox("Series", options=series_options, index=default_idx)
+    if mode != "Summary (all series)":
+        series_name = st.selectbox("Series", options=series_options, index=default_idx)
+    else:
+        series_name = series_options[default_idx]   # unused, keeps the run key stable
 
     method = None
     roll_min_train = DEFAULT_MIN_TRAIN
     roll_slow = False
+    sum_basis = BASIS_FIXED
+    sum_n = len(series_options)
+    sum_slow = False
     if mode == "Single Model":
         method = st.selectbox("Method", options=METHODS, index=0)
+    elif mode == "Summary (all series)":
+        sum_basis = st.radio(
+            "Evaluation basis",
+            options=[BASIS_FIXED, BASIS_ROLLING],
+            format_func=lambda b: (
+                "Fixed 2024–25 backtest (fast)" if b == BASIS_FIXED
+                else "Rolling origins (reliable, slow)"
+            ),
+            help=(
+                "The fixed backtest scores 2 observations per series and is quick. "
+                "Rolling replays ~31 origins per series — far more trustworthy, but "
+                "it takes several minutes across the full set."
+            ),
+        )
+        sum_n = st.slider(
+            "Number of series", min_value=10, max_value=len(series_options),
+            value=len(series_options), step=1,
+            help="Lower this to preview quickly before running the full set.",
+        )
+        sum_slow = st.checkbox(
+            "Include LightGBM + LSTM (much slower)", value=False,
+            help="The LSTM retrains for every series, and for every origin on the rolling basis.",
+        )
     elif mode == "Rolling Evaluation":
         roll_min_train = st.slider(
             "Minimum training years", min_value=25, max_value=45,
@@ -183,14 +225,15 @@ except Exception as e:
 # ---------------------------------------------------------------------------
 # Series summary
 # ---------------------------------------------------------------------------
-col_a, col_b, col_c, col_d = st.columns(4)
-col_a.metric("Observations", f"{len(series_df)}")
-col_a.caption(f"{series_df.index.year.min()}–{series_df.index.year.max()}")
-col_b.metric("Train / Test", f"{len(train_df)} / {len(test_df)}")
-col_c.metric("Latest level", f"{series_df['y'].iloc[-1]:.2f}")
-if len(series_df) > 1:
-    last_growth = 100 * (series_df["y"].iloc[-1] / series_df["y"].iloc[-2] - 1)
-    col_d.metric("YoY (latest)", f"{last_growth:+.2f}%")
+if mode != "Summary (all series)":
+    col_a, col_b, col_c, col_d = st.columns(4)
+    col_a.metric("Observations", f"{len(series_df)}")
+    col_a.caption(f"{series_df.index.year.min()}–{series_df.index.year.max()}")
+    col_b.metric("Train / Test", f"{len(train_df)} / {len(test_df)}")
+    col_c.metric("Latest level", f"{series_df['y'].iloc[-1]:.2f}")
+    if len(series_df) > 1:
+        last_growth = 100 * (series_df["y"].iloc[-1] / series_df["y"].iloc[-2] - 1)
+        col_d.metric("YoY (latest)", f"{last_growth:+.2f}%")
 
 st.markdown("---")
 
@@ -346,6 +389,43 @@ def _metrics_row(out: ModelOutput) -> pd.DataFrame:
     }])
 
 
+TREND_START_YEAR = 1980
+
+
+def _long_trend_lines(horizon: int = LONG_HORIZON) -> dict[str, pd.Series]:
+    """Log-linear reference trends spanning history plus the projection window."""
+    last_year = int(full_y_log.index[-1].year)
+    future_idx = pd.DatetimeIndex(
+        [pd.Timestamp(f"{last_year + i + 1}-01-01") for i in range(horizon)]
+    )
+    span = full_y_log.index.append(future_idx)
+
+    out: dict[str, pd.Series] = {}
+    full = fit_log_trend(full_y_log, span, start_year=None)
+    if full is not None:
+        out["Full-sample trend"] = full
+    recent = fit_log_trend(full_y_log, span, start_year=TREND_START_YEAR)
+    if recent is not None:
+        out[f"Post-{TREND_START_YEAR} trend"] = recent
+    return out
+
+
+def _render_trend_caption() -> None:
+    g_full = annual_growth_pct(full_y_log)
+    g_recent = annual_growth_pct(full_y_log, start_year=TREND_START_YEAR)
+    bits = []
+    if g_full is not None:
+        bits.append(f"full sample **{g_full:+.2f}%/yr**")
+    if g_recent is not None:
+        bits.append(f"post-{TREND_START_YEAR} **{g_recent:+.2f}%/yr**")
+    if bits:
+        st.caption(
+            "Reference trends (thin, no markers) are log-linear fits extended through the "
+            f"projection window — {' · '.join(bits)}. They are context for the model paths, "
+            "not forecasts from the horse race."
+        )
+
+
 def _run_long_forecast(method: str, horizon: int = LONG_HORIZON) -> pd.Series:
     """Refit a single method on the full sample and return a log-space forecast.
 
@@ -375,7 +455,8 @@ if "last_run_key" not in st.session_state:
     st.session_state["last_run_key"] = None
     st.session_state["result"] = None
 
-run_key = (mode, series_name, method, roll_min_train, roll_slow)
+run_key = (mode, series_name, method, roll_min_train, roll_slow,
+           sum_basis, sum_n, sum_slow)
 
 if run_clicked:
     st.session_state["last_run_key"] = run_key
@@ -480,13 +561,45 @@ def _compute_rolling() -> dict:
     return payload
 
 
+def _compute_summary() -> dict:
+    """Score every method on every series and aggregate."""
+    payload: dict = {"per": None, "raw": None, "methods": [], "error": None}
+    methods = default_methods(include_slow=sum_slow)
+    payload["methods"] = methods
+    names = available_series()[:sum_n]
+    bar = st.progress(0.0, text="Scoring series...")
+
+    def _tick(frac: float, label: str) -> None:
+        bar.progress(min(frac, 1.0), text=f"Scoring — {label[:44]}")
+
+    try:
+        per, raw = evaluate_series_set(
+            series_names=names,
+            pce_log=full_pce_log,
+            methods=methods,
+            basis=sum_basis,
+            train_end_year=TRAIN_END_YEAR,
+            horizon=TEST_HORIZON,
+            min_train=roll_min_train,
+            progress_cb=_tick,
+        )
+        payload["per"], payload["raw"] = per, raw
+    except Exception as e:
+        payload["error"] = str(e)
+    finally:
+        bar.empty()
+    return payload
+
+
 if st.session_state["result"] is None:
     if mode == "Single Model":
         st.session_state["result"] = _compute_single()
     elif mode == "Horse Race":
         st.session_state["result"] = _compute_race()
-    else:
+    elif mode == "Rolling Evaluation":
         st.session_state["result"] = _compute_rolling()
+    else:
+        st.session_state["result"] = _compute_summary()
 
 payload = st.session_state["result"]
 
@@ -553,8 +666,10 @@ if mode == "Single Model":
             full_history_log=full_y_log,
             projections={method: long_fc},
             title=f"{method} — 10-year projection ({full_y_log.index[-1].year + 1}–{full_y_log.index[-1].year + LONG_HORIZON})",
+            trend_lines=_long_trend_lines(LONG_HORIZON),
         )
         st.plotly_chart(fig_long, width='stretch')
+        _render_trend_caption()
 
 # ---------------------------------------------------------------------------
 # Horse Race mode
@@ -662,13 +777,15 @@ elif mode == "Horse Race":
         full_history_log=full_y_log,
         projections=projections,
         title=f"All methods — 10-year projection ({full_y_log.index[-1].year + 1}–{full_y_log.index[-1].year + LONG_HORIZON})",
+        trend_lines=_long_trend_lines(LONG_HORIZON),
     )
     st.plotly_chart(fig_long, width='stretch')
+    _render_trend_caption()
 
 # ---------------------------------------------------------------------------
 # Rolling Evaluation mode
 # ---------------------------------------------------------------------------
-else:
+elif mode == "Rolling Evaluation":
     st.subheader(f"Rolling evaluation — {series_name}")
 
     if payload["error"]:
@@ -770,5 +887,105 @@ where one unusual year decides the winner. This uses {per_method}.
   revised figures it could not have had at the time. A true real-time test needs data vintages.
 - OLS and ARDL remain conditional on the actual PCE path at every origin.
 - Skill at h=1–{TEST_HORIZON} says little about the 10-year projection.
+"""
+        )
+
+# ---------------------------------------------------------------------------
+# Summary mode — aggregate across every series
+# ---------------------------------------------------------------------------
+else:
+    st.subheader("Summary — model performance across the full dataset")
+
+    if payload["error"]:
+        st.error(payload["error"])
+        st.stop()
+
+    per = payload["per"]
+    raw = payload["raw"]
+    methods = payload["methods"]
+    if per is None or per.empty:
+        st.error("No results were produced.")
+        st.stop()
+
+    basis_label = (
+        "rolling origins (≈31 per series)" if sum_basis == BASIS_ROLLING
+        else f"the fixed {backtest_years[0]}–{backtest_years[-1]} backtest (2 obs per series)"
+    )
+    st.caption(
+        f"Scored **{per.shape[0]} series** × **{per.shape[1]} methods** on {basis_label}. "
+        "All figures are RMSE in log space; lower is better."
+    )
+    if sum_basis == BASIS_FIXED:
+        st.warning(
+            "⚠ On the fixed basis each series contributes only 2 observations, so this "
+            "ranking is noisy. Switch to **Rolling origins** in the sidebar for a "
+            "conclusion you can rely on."
+        )
+
+    summary = summary_table(per)
+    st.markdown("**Overall ranking**")
+    st.plotly_chart(
+        plot_summary_medians(summary, title="Median RMSE across series"),
+        width='stretch',
+    )
+    st.dataframe(summary.set_index("Method").round(4), width='stretch')
+    _render_footnote(list(summary["Method"]))
+
+    st.markdown("---")
+    st.markdown("**Against the naive benchmark**")
+    vb = vs_benchmark(per, benchmark=NAIVE)
+    if not vb.empty:
+        st.dataframe(vb.set_index("Method").round(2), width='stretch')
+        clear = vb[vb["Win rate %"] >= 50]["Method"].tolist()
+        weak = vb[vb["Win rate %"] < 50]["Method"].tolist()
+        if clear:
+            st.success(f"✅ Beat a random walk on most series: {', '.join(clear)}")
+        if weak:
+            st.error(
+                f"❌ Lose to a random walk on most series: {', '.join(weak)} — "
+                "these are not earning their complexity."
+            )
+
+    st.markdown("---")
+    st.markdown("**Key match-ups**")
+    pr = pair_records(per, [("ARDL", "OLS"), ("ARDL", NAIVE), ("OLS", NAIVE)])
+    if not pr.empty:
+        st.dataframe(pr.set_index("Match-up").round(4), width='stretch')
+
+    st.markdown("**Every pairing** — read as: row method beats column method on X% of series")
+    h2h = head_to_head(per)
+    if not h2h.empty:
+        st.plotly_chart(
+            plot_head_to_head(h2h, title="Pairwise win rates (%)"),
+            width='stretch',
+        )
+
+    if sum_basis == BASIS_ROLLING and raw is not None and not raw.empty:
+        st.markdown("---")
+        st.markdown("**Does the ranking survive the inflation shock?**")
+        et = era_table(raw, methods, shock_start=SHOCK_START)
+        if not et.empty:
+            st.plotly_chart(
+                plot_rolling_by_era(et, title="Pooled RMSE by era, all series"),
+                width='stretch',
+            )
+            st.dataframe(et.set_index("Method").round(4), width='stretch')
+
+    with st.expander("How to read this", expanded=False):
+        st.markdown(
+            f"""
+Each series is scored independently, then the results are aggregated, so no single
+category can decide the ranking.
+
+- **Median RMSE** — the typical error across series. More robust than the mean,
+  which a few volatile categories (fuel, used cars) would dominate.
+- **Best on N series** — how often a method is the outright winner. A method can
+  have a good median without ever winning, and vice versa.
+- **Win rate** — the share of series where one method beats another. This is the
+  fairest head-to-head, since it does not let one badly-behaved series swing the result.
+
+OLS and ARDL are marked {FOOTNOTE_MARK}: they receive the actual PCE path, while the
+univariate methods forecast without it. Their numbers are conditional and flattered
+relative to the rest.
 """
         )
