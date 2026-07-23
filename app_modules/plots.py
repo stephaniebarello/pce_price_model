@@ -115,6 +115,63 @@ def plot_horse_race(
     return fig
 
 
+def plot_rolling_by_era(era_table: pd.DataFrame, title: str) -> go.Figure:
+    """Grouped bars: RMSE per method within each era.
+
+    The point of the chart is the *reordering* between eras, so methods keep
+    their horse-race colours and eras become the grouping axis.
+    """
+    fig = go.Figure()
+    eras = [c for c in era_table.columns if c != "Method"]
+    for _, row in era_table.iterrows():
+        name = row["Method"]
+        fig.add_trace(go.Bar(
+            x=eras,
+            y=[row[e] for e in eras],
+            name=name,
+            marker_color=_MODEL_COLORS.get(name, "#888"),
+        ))
+    fig.update_layout(
+        title=title,
+        barmode="group",
+        xaxis_title="",
+        yaxis_title="RMSE (log space)",
+        template="plotly_white",
+        height=440,
+    )
+    return fig
+
+
+def plot_rolling_over_time(df: pd.DataFrame, title: str, shock_start: int = 2020) -> go.Figure:
+    """RMSE per target year, one line per method — shows *when* methods fail."""
+    fig = go.Figure()
+    for name, g in df.groupby("method"):
+        by_year = g.groupby("target").apply(
+            lambda x: float((x["error"] ** 2).mean() ** 0.5)
+        )
+        fig.add_trace(go.Scatter(
+            x=list(by_year.index), y=list(by_year.values),
+            mode="lines", name=name,
+            line=dict(color=_MODEL_COLORS.get(name, "#888"), width=2),
+        ))
+    if len(df):
+        fig.add_vrect(
+            x0=shock_start - 0.5, x1=float(df["target"].max()) + 0.5,
+            fillcolor="#d62728", opacity=0.07, line_width=0,
+            annotation_text="inflation shock", annotation_position="top left",
+            annotation_font_size=10,
+        )
+    fig.update_layout(
+        title=title,
+        xaxis_title="Target year",
+        yaxis_title="RMSE (log space)",
+        template="plotly_white",
+        hovermode="x unified",
+        height=440,
+    )
+    return fig
+
+
 def plot_long_forecast(
     full_history_log: pd.Series,
     projections: dict[str, pd.Series],

@@ -15,6 +15,48 @@ out-of-sample performance in a "horse race".
 6. **LightGBM** (mlforecast, lags 1–3, first-differenced target)
 7. **LSTM** (neuralforecast)
 
+## Rolling evaluation — why the fixed backtest isn't enough
+
+The fixed 2024–25 split scores every method on **two observations**, so one
+unusual year decides the winner. The third app mode replays history instead:
+for each origin year T it fits on 1959–T, forecasts T+1…T+2, and scores against
+what happened — 31 origins and 62 forecast observations per method rather than 2.
+
+The window **expands** (always starting at 1959) rather than sliding, because 65
+annual observations are too few to discard early history, and the ARDL already
+absorbs structural change through its break dummies.
+
+It matters. On New motor vehicles:
+
+| method | single origin (2023) | 31 origins pooled |
+|---|---|---|
+| AutoARIMA | **0.0108** | 0.0348 |
+| Naive RW+drift | 0.0341 | 0.0402 |
+| OLS | 0.0485 | 0.0361 |
+
+One origin makes AutoARIMA look 3× better than a random walk; 31 origins put it
+13% ahead. OLS flips from *worse* than naive to *better*.
+
+**The ranking is regime-dependent** — across 20 series and 7,440 forecast
+observations:
+
+| method | calm (pre-2020) | shock (2020+) |
+|---|---|---|
+| Naive RW+drift | 0.0930 | **0.0782** |
+| OLS | 0.0608 | **0.0696** ← best in shock |
+| AutoARIMA | **0.0466** ← best in calm | 0.0723 |
+
+AutoARIMA beats naive by 50% in calm years; in the shock that falls to 11% and
+it loses the top spot. Naive is the only method that *improves* during the
+shock — prices trended hard and consistently, which is exactly what a drift
+extrapolates well. The app reports the split and flags when the winner changes.
+
+Limitations, which belong in any writeup:
+- *Pseudo* out-of-sample — the BEA file is the current vintage, so each origin
+  sees revised data it could not have had in real time.
+- OLS/ARDL stay conditional on the actual PCE path at every origin.
+- Skill at h=1–2 says little about the 10-year projection.
+
 ## The PCE path used by OLS and ARDL
 
 Both structural models take aggregate `log pce` as an exogenous regressor, so
@@ -135,6 +177,7 @@ project/
     ├── data_loader.py       # BEA CSV loader + train/test split
     ├── cbo_loader.py        # CBO growth rates chained onto the BEA level
     ├── naive_forecaster.py  # random walk with drift (benchmark)
+    ├── rolling_eval.py      # expanding-window out-of-sample evaluation
     ├── series_list.py       # curated 78 PCE categories
     ├── stationarity.py      # ADF / KPSS / Lee–Strazicich
     ├── breaks.py            # PELT on standardized growth + DT/DU dummies

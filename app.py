@@ -33,10 +33,22 @@ from app_modules.horse_race import (
     run_horse_race,
     ModelOutput,
 )
+from app_modules.rolling_eval import (
+    rolling_evaluate,
+    summarize,
+    summarize_by_era,
+    beats_benchmark,
+    default_methods,
+    n_origins,
+    DEFAULT_MIN_TRAIN,
+    SHOCK_START,
+)
 from app_modules.plots import (
     plot_single_forecast,
     plot_horse_race,
     plot_long_forecast,
+    plot_rolling_by_era,
+    plot_rolling_over_time,
 )
 
 
@@ -64,18 +76,37 @@ with st.sidebar:
     st.header("Configuration")
     mode = st.radio(
         "Mode",
-        options=["Single Model", "Horse Race"],
-        help="Single Model fits one method. Horse Race fits all 7 and compares.",
+        options=["Single Model", "Horse Race", "Rolling Evaluation"],
+        help=(
+            "Single Model fits one method. Horse Race fits all methods on the "
+            "fixed 2024–25 split. Rolling Evaluation replays history across many "
+            "origins for a far more reliable ranking."
+        ),
     )
 
     series_options = available_series()
     default_idx = series_options.index("New motor vehicles (55)") if "New motor vehicles (55)" in series_options else 0
     series_name = st.selectbox("Series", options=series_options, index=default_idx)
 
+    method = None
+    roll_min_train = DEFAULT_MIN_TRAIN
+    roll_slow = False
     if mode == "Single Model":
         method = st.selectbox("Method", options=METHODS, index=0)
-    else:
-        method = None
+    elif mode == "Rolling Evaluation":
+        roll_min_train = st.slider(
+            "Minimum training years", min_value=25, max_value=45,
+            value=DEFAULT_MIN_TRAIN, step=1,
+            help=(
+                "Training years before the first origin. All methods run at 25, "
+                "but ARDL fits ~10 parameters, so fewer than ~35 observations "
+                "gives unreliable coefficients. Lower = more origins, noisier fits."
+            ),
+        )
+        roll_slow = st.checkbox(
+            "Include LightGBM + LSTM (slow)", value=False,
+            help="Adds roughly a minute per run; the LSTM retrains at every origin.",
+        )
 
     st.markdown("---")
     st.caption(
@@ -344,7 +375,7 @@ if "last_run_key" not in st.session_state:
     st.session_state["last_run_key"] = None
     st.session_state["result"] = None
 
-run_key = (mode, series_name, method)
+run_key = (mode, series_name, method, roll_min_train, roll_slow)
 
 if run_clicked:
     st.session_state["last_run_key"] = run_key
@@ -422,8 +453,40 @@ def _compute_race() -> dict:
     return payload
 
 
+def _compute_rolling() -> dict:
+    """Replay history: fit at every origin from `roll_min_train` onward."""
+    payload: dict = {"df": None, "methods": [], "error": None}
+    methods = default_methods(include_slow=roll_slow)
+    payload["methods"] = methods
+    bar = st.progress(0.0, text="Replaying history...")
+
+    def _tick(frac: float, label: str) -> None:
+        bar.progress(min(frac, 1.0), text=f"Replaying history — {label}")
+
+    try:
+        payload["df"] = rolling_evaluate(
+            y_log=full_y_log,
+            pce_log=full_pce_log,
+            horizon=TEST_HORIZON,
+            min_train=roll_min_train,
+            methods=methods,
+            is_pce_series=is_pce,
+            progress_cb=_tick,
+        )
+    except Exception as e:
+        payload["error"] = str(e)
+    finally:
+        bar.empty()
+    return payload
+
+
 if st.session_state["result"] is None:
-    st.session_state["result"] = _compute_single() if mode == "Single Model" else _compute_race()
+    if mode == "Single Model":
+        st.session_state["result"] = _compute_single()
+    elif mode == "Horse Race":
+        st.session_state["result"] = _compute_race()
+    else:
+        st.session_state["result"] = _compute_rolling()
 
 payload = st.session_state["result"]
 
@@ -431,7 +494,13 @@ payload = st.session_state["result"]
 # ---------------------------------------------------------------------------
 # Conditional-backtest notice (applies to the structural models only)
 # ---------------------------------------------------------------------------
-if not is_pce:
+if not is_pce and mode == "Rolling Evaluation":
+    st.caption(
+        "ℹ️ **Conditional.** At every origin, OLS and ARDL receive the *actual* PCE index "
+        "over the forecast window as their exogenous regressor, so their errors measure the "
+        "category equation given a known PCE path. The univariate methods are unaffected."
+    )
+elif not is_pce:
     st.caption(
         f"ℹ️ **Conditional backtest.** OLS and ARDL take the *actual* BEA PCE index for "
         f"{backtest_years[0]}–{backtest_years[-1]} as their exogenous regressor, so their "
@@ -490,7 +559,7 @@ if mode == "Single Model":
 # ---------------------------------------------------------------------------
 # Horse Race mode
 # ---------------------------------------------------------------------------
-else:
+elif mode == "Horse Race":
     st.subheader(f"Horse race — {series_name}")
     st.warning(
         "⚠ Small-sample caveat: only 65 training observations. Results from "
@@ -595,3 +664,111 @@ else:
         title=f"All methods — 10-year projection ({full_y_log.index[-1].year + 1}–{full_y_log.index[-1].year + LONG_HORIZON})",
     )
     st.plotly_chart(fig_long, width='stretch')
+
+# ---------------------------------------------------------------------------
+# Rolling Evaluation mode
+# ---------------------------------------------------------------------------
+else:
+    st.subheader(f"Rolling evaluation — {series_name}")
+
+    if payload["error"]:
+        st.error(payload["error"])
+        st.stop()
+
+    df = payload["df"]
+    methods = payload["methods"]
+    if df is None or df.empty:
+        st.error("No forecasts were produced. Try lowering the minimum training years.")
+        st.stop()
+
+    n_org = df["origin"].nunique()
+    per_method = len(df) // max(len(methods), 1)
+    st.caption(
+        f"Trained at **{n_org} origins** ({df['origin'].min()}–{df['origin'].max()}), "
+        f"forecasting h=1…{TEST_HORIZON} at each. That is **{per_method} forecast "
+        f"observations per method**, versus **{TEST_HORIZON}** in the fixed backtest."
+    )
+
+    if n_org < 10:
+        st.warning(
+            f"⚠ Only **{n_org} origins** available — this series is too short "
+            f"(starts {full_y_log.index[0].year}) for the rolling evaluation to be much "
+            "more reliable than the fixed backtest. Lower the minimum training years to "
+            "gain origins, at the cost of shakier coefficient estimates."
+        )
+
+    summary = summarize(df, methods)
+    era = summarize_by_era(df, methods, shock_start=SHOCK_START)
+    if not era.empty:
+        empty_eras = [c for c in era.columns if c != "Method" and era[c].isna().all()]
+        if empty_eras:
+            st.info(
+                "All origins fall in one regime, so the era split is not informative here "
+                f"(no data for: {', '.join(empty_eras)})."
+            )
+
+    st.markdown("**Pooled accuracy across all origins (log space, best first)**")
+    st.dataframe(summary.set_index("Method").round(4), width='stretch')
+    _render_footnote(list(summary["Method"]))
+
+    beat, lost, bench_rmse = beats_benchmark(summary)
+    if np.isfinite(bench_rmse):
+        st.markdown(f"**Versus the benchmark** (Naive RW+drift, RMSE = {bench_rmse:.4f})")
+        if beat:
+            st.success(f"✅ Beat the benchmark over {n_org} origins: {', '.join(beat)}")
+        if lost:
+            st.error(f"❌ Did **not** beat the benchmark: {', '.join(lost)}")
+        if not beat:
+            st.warning(
+                "No method beat a random walk with drift across the full history. "
+                "That is a legitimate finding, not a bug."
+            )
+
+    st.markdown("---")
+    st.subheader("Does the ranking hold up across regimes?")
+    if not era.empty:
+        st.plotly_chart(
+            plot_rolling_by_era(era, title=f"RMSE by era — {series_name}"),
+            width='stretch',
+        )
+        st.dataframe(era.set_index("Method").round(4), width='stretch')
+        cols = [c for c in era.columns if c != "Method"]
+        if len(cols) == 2 and era[cols].notna().all(axis=None):
+            w_calm = era.loc[era[cols[0]].idxmin(), "Method"]
+            w_shock = era.loc[era[cols[1]].idxmin(), "Method"]
+            if w_calm != w_shock:
+                st.warning(
+                    f"⚠ **The ranking flips.** {w_calm} wins in the calm period but "
+                    f"{w_shock} wins during the inflation shock. A single-origin backtest "
+                    "cannot detect this — and the 10-year projection starts from the "
+                    "post-shock regime."
+                )
+            else:
+                st.info(f"**{w_calm}** wins in both regimes — the ranking is stable here.")
+
+    st.plotly_chart(
+        plot_rolling_over_time(
+            df, title=f"RMSE by target year — {series_name}", shock_start=SHOCK_START
+        ),
+        width='stretch',
+    )
+
+    with st.expander("What this does, and what it can't tell you", expanded=False):
+        st.markdown(
+            f"""
+**How it works.** For each origin year T from {df['origin'].min()} to {df['origin'].max()},
+the model is fitted on 1959–T and asked to forecast T+1…T+{TEST_HORIZON}, then scored
+against what actually happened. The training window **expands** — it always starts at
+1959 and grows by a year each time — because {len(full_y_log)} annual observations are
+too few to discard early history.
+
+**Why bother.** The fixed backtest scores every method on {TEST_HORIZON} observations,
+where one unusual year decides the winner. This uses {per_method}.
+
+**Limitations.**
+- *Pseudo* out-of-sample: the BEA file is the current vintage, so each origin sees
+  revised figures it could not have had at the time. A true real-time test needs data vintages.
+- OLS and ARDL remain conditional on the actual PCE path at every origin.
+- Skill at h=1–{TEST_HORIZON} says little about the 10-year projection.
+"""
+        )
