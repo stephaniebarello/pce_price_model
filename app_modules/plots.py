@@ -7,6 +7,8 @@ import plotly.graph_objects as go
 
 
 _MODEL_COLORS = {
+    # Benchmark in neutral grey so the fitted methods read against it.
+    "Naive RW+drift": "#7f7f7f",
     "OLS":       "#1f77b4",
     "ARDL":      "#ff7f0e",
     "AutoARIMA": "#2ca02c",

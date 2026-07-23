@@ -21,6 +21,10 @@ build/
 # Streamlit
 .streamlit/secrets.toml
 
+# PyTorch Lightning / neuralforecast training logs
+lightning_logs/
+checkpoints/
+
 # macOS
 .DS_Store
 

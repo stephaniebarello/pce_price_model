@@ -1,6 +1,10 @@
 """OLS forecaster: log y_t = b0 + b1 log y_{t-1} + b2 log y_{t-2} + b3 log pce_t.
 
-Two-stage: forecast log_pce via its own AR(2) OLS first, then plug into main.
+The log_pce path over the forecast window is supplied by the caller rather than
+projected internally: actual BEA PCE for the conditional backtest, and the
+CBO-chained projection for the 10-year forecast. The AR(2) helpers below are
+retained because they are the model itself when the PCE aggregate is the
+selected series.
 """
 
 from __future__ import annotations
@@ -65,33 +69,30 @@ def forecast_ols(
     """Main OLS forecaster.
 
     train_y_log / train_pce_log: aligned series indexed by ds (timestamps).
-    If future_pce_log is provided (aligned with forecast dates), use it;
-    otherwise fit AR(2) on PCE and forecast it first.
+    future_pce_log: the exogenous log PCE path over the forecast window,
+    supplied by the caller (actual PCE for the backtest, CBO for the
+    projection). Required.
     """
-    # 1. PCE forecast if not provided
-    pce_model = None
     if future_pce_log is None:
-        pce_model = _fit_ar2_ols(train_pce_log)
-        pce_hist = train_pce_log.dropna().values.tolist()
-        pce_fc_values = _forecast_ar2(pce_model, pce_hist, horizon)
-        # Build date index for forecast: annual ds extending from last train date
-        last_year = train_pce_log.index[-1].year
-        fc_idx = pd.to_datetime([f"{last_year + i + 1}-01-01" for i in range(horizon)])
-        pce_forecast_log = pd.Series(pce_fc_values, index=fc_idx, name="log_pce_fc")
-    else:
-        pce_forecast_log = future_pce_log.copy()
+        raise ValueError(
+            "future_pce_log is required. Supply the actual PCE path (backtest) "
+            "or the CBO-chained projection."
+        )
+
+    # 1. Forecast-window PCE path, re-indexed onto the forecast dates
+    last_year = train_y_log.index[-1].year
+    fc_idx = pd.DatetimeIndex([pd.Timestamp(f"{last_year + i + 1}-01-01") for i in range(horizon)])
+    pce_forecast_log = pd.Series(
+        np.asarray(future_pce_log, dtype=float)[:horizon], index=fc_idx, name="log_pce_fc"
+    )
+    pce_model = None
 
     # 2. Fit main equation on training data
     main_model = _fit_ols_with_pce(train_y_log, train_pce_log)
 
     # 3. In-sample fitted values (log)
-    fitted_log = pd.Series(main_model.fittedvalues.values, index=main_model.fittedvalues.index, name="fitted_log")
-    # Reindex to align with training dates
-    df_tr = pd.DataFrame({"y": train_y_log, "pce": train_pce_log})
-    df_tr["l1"] = df_tr["y"].shift(1)
-    df_tr["l2"] = df_tr["y"].shift(2)
-    df_tr = df_tr.dropna()
-    fitted_log.index = df_tr.index
+    fitted_log = pd.Series(main_model.fittedvalues.values,
+                           index=main_model.fittedvalues.index, name="fitted_log")
 
     # 4. Recursive out-of-sample forecast
     b0 = main_model.params["const"]

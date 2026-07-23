@@ -21,11 +21,16 @@ from app_modules.data_loader import (
     split_train_test,
 )
 from app_modules.series_list import PCE_AGGREGATE
+from app_modules.cbo_loader import (
+    project_pce_log,
+    actual_pce_log_path,
+    cbo_coverage,
+)
 from app_modules.horse_race import (
     METHODS,
+    NAIVE,
     run_method,
     run_horse_race,
-    build_metrics_table,
     ModelOutput,
 )
 from app_modules.plots import (
@@ -77,8 +82,13 @@ with st.sidebar:
         f"**Fixed split:** train ≤ {TRAIN_END_YEAR} · test {TRAIN_END_YEAR + 1}–{TRAIN_END_YEAR + TEST_HORIZON} (h={TEST_HORIZON})."
     )
     st.caption(f"**10-year projection:** refit on full sample, forecast h={LONG_HORIZON}.")
+    _cbo_lo, _cbo_hi = cbo_coverage()
+    st.caption(
+        f"**PCE path (OLS/ARDL exog):** actual BEA in the backtest · "
+        f"CBO {_cbo_lo}–{_cbo_hi} chained onto the BEA level for the projection."
+    )
 
-    run_clicked = st.button("Run", type="primary", use_container_width=True)
+    run_clicked = st.button("Run", type="primary", width='stretch')
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +121,35 @@ full_pce_log = pce_df["y_log"]
 
 
 # ---------------------------------------------------------------------------
+# Exogenous PCE paths for the structural models (OLS, ARDL)
+#
+#   Backtest  -> ACTUAL BEA PCE over 2024-2025. This makes the backtest a
+#                CONDITIONAL forecast: given the true PCE path, how well does
+#                the category equation do? It isolates category-model skill
+#                from PCE-forecast error, at the cost of no longer being a
+#                pure out-of-sample test.
+#   10-year   -> CBO growth rates chained onto the last actual BEA level.
+# ---------------------------------------------------------------------------
+backtest_years = [TRAIN_END_YEAR + i + 1 for i in range(TEST_HORIZON)]
+try:
+    backtest_pce_log = actual_pce_log_path(full_pce_log, backtest_years)
+except Exception as e:
+    st.error(f"Could not build the actual PCE path for the backtest: {e}")
+    st.stop()
+
+try:
+    long_pce_log = project_pce_log(
+        last_actual_year=int(full_pce_log.index[-1].year),
+        last_actual_log_level=float(full_pce_log.iloc[-1]),
+        horizon=LONG_HORIZON,
+    )
+    cbo_ok, cbo_msg = True, ""
+except Exception as e:
+    long_pce_log = None
+    cbo_ok, cbo_msg = False, str(e)
+
+
+# ---------------------------------------------------------------------------
 # Series summary
 # ---------------------------------------------------------------------------
 col_a, col_b, col_c, col_d = st.columns(4)
@@ -128,9 +167,62 @@ st.markdown("---")
 # ---------------------------------------------------------------------------
 # Helpers for rendering
 # ---------------------------------------------------------------------------
+def _render_diff_banner(differenced):
+    """State plainly whether the ARDL equation was estimated in differences."""
+    if differenced:
+        st.warning(
+            "**Differenced.** The series tested non-stationary, so the equation is "
+            "estimated in first differences: Δlog y on Δlog pce and differenced "
+            "break dummies (a level shift becomes a pulse, a trend shift becomes a "
+            "step). Forecasts are integrated back to log levels."
+        )
+    elif differenced is False:
+        st.info("**Levels.** The series tested stationary; the equation is estimated in log levels.")
+
+
+def _years(dates) -> list[int]:
+    return [pd.Timestamp(d).year for d in (dates or [])]
+
+
+def _render_breakpoints(pelt_dates, ls_dates) -> None:
+    """Show the two independent break estimates side by side.
+
+    PELT (used to build the DU/DT dummies) and Lee-Strazicich (estimated inside
+    the unit-root test) locate breaks by completely different routes, so
+    agreement between them is a genuine robustness check. LS breaks are
+    reported only — they do not enter the ARDL design matrix.
+    """
+    pelt_y, ls_y = _years(pelt_dates), _years(ls_dates)
+    st.write(f"**PELT breakpoints (used for dummies):** {pelt_y if pelt_y else 'none detected'}")
+    st.write(f"**Lee–Strazicich breakpoints (reported only):** {ls_y if ls_y else 'n/a'}")
+
+    if pelt_y and ls_y:
+        close = [(p, l) for p in pelt_y for l in ls_y if abs(p - l) <= 2]
+        if close:
+            pairs = ", ".join(f"{p}≈{l}" for p, l in close)
+            st.caption(f"✓ The two methods agree within 2 years on: {pairs}.")
+        else:
+            st.caption(
+                "⚠ The two methods locate different break dates. Treat the break "
+                "specification as uncertain for this series."
+            )
+
+
 def _render_single_diagnostics(out: ModelOutput):
     md = out.metadata or {}
-    if out.method == "OLS":
+    if out.method == NAIVE:
+        with st.expander("Benchmark diagnostics", expanded=True):
+            st.write(f"**Spec:** `{md.get('spec', '')}`")
+            st.write(
+                f"**Drift (mu):** {md.get('drift', float('nan')):.5f} in logs "
+                f"≈ **{md.get('drift_pct', float('nan')):.2f}% per year**"
+            )
+            st.write(f"**Residual sigma:** {md.get('sigma', float('nan')):.5f}")
+            st.caption(
+                "This is the floor. Any method that does not beat it out-of-sample "
+                "is not earning its complexity."
+            )
+    elif out.method == "OLS":
         with st.expander("OLS diagnostics", expanded=True):
             st.write(f"**Spec:** `{md.get('spec', '')}`")
             params = md.get("params", {})
@@ -138,7 +230,7 @@ def _render_single_diagnostics(out: ModelOutput):
                 st.write("**Coefficients**")
                 st.dataframe(
                     pd.DataFrame({"coef": params}).round(4),
-                    use_container_width=True,
+                    width='stretch',
                 )
     elif out.method == "ARDL":
         with st.expander("ARDL diagnostics", expanded=True):
@@ -148,10 +240,10 @@ def _render_single_diagnostics(out: ModelOutput):
                 f"KPSS p = {md.get('kpss_p'):.4f}, "
                 f"LS stat = {md.get('ls_stat'):.4f}"
             )
-            st.write(f"**Differenced:** {md.get('differenced')}")
-            bps = md.get("breakpoints", [])
-            st.write(f"**Breakpoints:** {bps if bps else 'none detected'}")
+            _render_diff_banner(md.get("differenced"))
+            _render_breakpoints(md.get("breakpoints", []), md.get("ls_breakpoints", []))
             st.write(f"**Chosen ARDL lag (p):** {md.get('chosen_lags')}")
+            st.write(f"**Distributed-lag order on log_pce (q):** {md.get('dl_order')}")
             bg_p = md.get("bg_pvalue")
             if bg_p is not None and not (isinstance(bg_p, float) and np.isnan(bg_p)):
                 st.write(
@@ -171,6 +263,43 @@ def _render_single_diagnostics(out: ModelOutput):
                 st.error(md["error"])
 
 
+CONDITIONAL_METHODS = ("OLS", "ARDL")
+FOOTNOTE_MARK = "†"
+
+
+def _mark_conditional(table: pd.DataFrame) -> pd.DataFrame:
+    """Flag the rows whose test-period errors are conditional on the true PCE path.
+
+    Without this the metrics table invites a straight cross-method comparison,
+    but OLS and ARDL are handed the actual 2024-25 PCE while the five
+    univariate methods forecast blind.
+    """
+    if is_pce:
+        return table
+    marked = table.copy()
+    marked["Method"] = [
+        f"{m} {FOOTNOTE_MARK}" if m in CONDITIONAL_METHODS else m
+        for m in marked["Method"]
+    ]
+    return marked
+
+
+def _render_footnote(methods_shown) -> None:
+    if is_pce:
+        return
+    flagged = [m for m in methods_shown if m in CONDITIONAL_METHODS]
+    if not flagged:
+        return
+    verb = "receive" if len(flagged) > 1 else "receives"
+    st.caption(
+        f"{FOOTNOTE_MARK} **{' and '.join(flagged)}** {verb} the *actual* "
+        f"{backtest_years[0]}–{backtest_years[-1]} PCE index as an exogenous regressor, so the "
+        "OOS columns are **conditional** on a known PCE path. The other methods are "
+        "univariate and forecast without it — the OOS columns are not directly "
+        "comparable across the two groups."
+    )
+
+
 def _metrics_row(out: ModelOutput) -> pd.DataFrame:
     from app_modules.metrics import in_sample_metrics, out_sample_metrics
     ism = in_sample_metrics(train_y_log, out.fitted_log)
@@ -187,14 +316,18 @@ def _metrics_row(out: ModelOutput) -> pd.DataFrame:
 
 
 def _run_long_forecast(method: str, horizon: int = LONG_HORIZON) -> pd.Series:
-    """Refit a single method on the full sample and return a log-space forecast."""
-    future_pce = None
+    """Refit a single method on the full sample and return a log-space forecast.
+
+    OLS/ARDL take the CBO-chained PCE path as their exogenous regressor. When
+    the PCE aggregate itself is the selected series, the models forecast it
+    directly (handing them CBO would make the horse race meaningless).
+    """
     out = run_method(
         method,
         train_y_log=full_y_log,
         train_pce_log=full_pce_log,
         horizon=horizon,
-        future_pce_log=future_pce,
+        future_pce_log=long_pce_log,
         is_pce_series=is_pce,
     )
     return out.forecast_log
@@ -202,6 +335,10 @@ def _run_long_forecast(method: str, horizon: int = LONG_HORIZON) -> pd.Series:
 
 # ---------------------------------------------------------------------------
 # Session state cache so "Run" persists across reruns
+#
+# Fitting happens ONLY when the cached payload is empty. Streamlit reruns the
+# whole script on every widget interaction, so without this the app would refit
+# all seven methods — including training the LSTM from scratch — on every click.
 # ---------------------------------------------------------------------------
 if "last_run_key" not in st.session_state:
     st.session_state["last_run_key"] = None
@@ -222,24 +359,98 @@ if st.session_state["last_run_key"] is None:
     st.stop()
 
 
+def _compute_single() -> dict:
+    """Fit one method on the backtest split, then refit on the full sample."""
+    payload: dict = {"error": None, "out": None, "long_fc": pd.Series(dtype=float),
+                     "long_error": None}
+    with st.spinner(f"Fitting {method}..."):
+        try:
+            payload["out"] = run_method(
+                method,
+                train_y_log=train_y_log,
+                train_pce_log=train_pce_log,
+                horizon=TEST_HORIZON,
+                future_pce_log=backtest_pce_log,
+                is_pce_series=is_pce,
+            )
+        except Exception as e:
+            payload["error"] = str(e)
+            return payload
+
+    with st.spinner(f"Refitting {method} on the full sample..."):
+        if not cbo_ok and not is_pce:
+            payload["long_error"] = cbo_msg
+        else:
+            try:
+                payload["long_fc"] = _run_long_forecast(method, horizon=LONG_HORIZON)
+            except Exception as e:
+                payload["long_error"] = str(e)
+    return payload
+
+
+def _compute_race() -> dict:
+    """Fit all seven methods on the backtest split, then refit on the full sample."""
+    payload: dict = {"outputs": None, "table": None, "projections": {},
+                     "long_errors": {}}
+    with st.spinner("Fitting all 7 methods..."):
+        outputs, table = run_horse_race(
+            train_y_log=train_y_log,
+            train_pce_log=train_pce_log,
+            test_y_log=test_y_log,
+            horizon=TEST_HORIZON,
+            future_pce_log=backtest_pce_log,
+            is_pce_series=is_pce,
+        )
+    payload["outputs"] = outputs
+    payload["table"] = table
+
+    projections: dict[str, pd.Series] = {}
+    progress = st.progress(0.0, text="Refitting on the full sample...")
+    for i, m in enumerate(METHODS):
+        if not cbo_ok and not is_pce and m in ("OLS", "ARDL"):
+            payload["long_errors"][m] = cbo_msg
+            projections[m] = pd.Series(dtype=float)
+        else:
+            try:
+                projections[m] = _run_long_forecast(m, horizon=LONG_HORIZON)
+            except Exception as e:
+                payload["long_errors"][m] = str(e)
+                projections[m] = pd.Series(dtype=float)
+        progress.progress((i + 1) / len(METHODS), text=f"Done: {m}")
+    progress.empty()
+    payload["projections"] = projections
+    return payload
+
+
+if st.session_state["result"] is None:
+    st.session_state["result"] = _compute_single() if mode == "Single Model" else _compute_race()
+
+payload = st.session_state["result"]
+
+
+# ---------------------------------------------------------------------------
+# Conditional-backtest notice (applies to the structural models only)
+# ---------------------------------------------------------------------------
+if not is_pce:
+    st.caption(
+        f"ℹ️ **Conditional backtest.** OLS and ARDL take the *actual* BEA PCE index for "
+        f"{backtest_years[0]}–{backtest_years[-1]} as their exogenous regressor, so their "
+        "test-period errors measure the category equation given a known PCE path — not a "
+        "pure out-of-sample forecast. The other five methods are univariate and unaffected. "
+        "The 10-year projection instead uses CBO growth chained onto the BEA level."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Single Model mode
 # ---------------------------------------------------------------------------
 if mode == "Single Model":
     st.subheader(f"{method} — {series_name}")
 
-    with st.spinner(f"Fitting {method}..."):
-        try:
-            out = run_method(
-                method,
-                train_y_log=train_y_log,
-                train_pce_log=train_pce_log,
-                horizon=TEST_HORIZON,
-                is_pce_series=is_pce,
-            )
-        except Exception as e:
-            st.error(f"{method} failed: {e}")
-            st.stop()
+    if payload["error"]:
+        st.error(f"{method} failed: {payload['error']}")
+        st.stop()
+    out = payload["out"]
 
     fig = plot_single_forecast(
         train_y_log=train_y_log,
@@ -248,25 +459,25 @@ if mode == "Single Model":
         forecast_log=out.forecast_log,
         title=f"{method} fit & 2024–2025 forecast — {series_name}",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width='stretch')
 
     _render_single_diagnostics(out)
 
     st.markdown("**Metrics (log space)**")
     st.dataframe(
-        _metrics_row(out).set_index("Method").round(4),
-        use_container_width=True,
+        _mark_conditional(_metrics_row(out)).set_index("Method").round(4),
+        width='stretch',
     )
+    _render_footnote([out.method])
 
     # 10-year true forecast
     st.markdown("---")
     st.subheader("10-year true forecast (refit on 1959–2025, project to 2035)")
-    with st.spinner(f"Refitting {method} on full sample..."):
-        try:
-            long_fc = _run_long_forecast(method, horizon=LONG_HORIZON)
-        except Exception as e:
-            st.error(f"Long forecast failed: {e}")
-            long_fc = pd.Series(dtype=float)
+    if not is_pce and method in ("OLS", "ARDL"):
+        st.caption("PCE path: CBO growth rates chained onto the actual BEA 2025 level.")
+    long_fc = payload["long_fc"]
+    if payload["long_error"]:
+        st.error(f"Long forecast failed: {payload['long_error']}")
 
     if len(long_fc) > 0:
         fig_long = plot_long_forecast(
@@ -274,7 +485,7 @@ if mode == "Single Model":
             projections={method: long_fc},
             title=f"{method} — 10-year projection ({full_y_log.index[-1].year + 1}–{full_y_log.index[-1].year + LONG_HORIZON})",
         )
-        st.plotly_chart(fig_long, use_container_width=True)
+        st.plotly_chart(fig_long, width='stretch')
 
 # ---------------------------------------------------------------------------
 # Horse Race mode
@@ -287,13 +498,17 @@ else:
         "them as illustrative rather than authoritative."
     )
 
-    with st.spinner("Fitting all 7 methods..."):
-        outputs, table = run_horse_race(
-            train_y_log=train_y_log,
-            train_pce_log=train_pce_log,
-            test_y_log=test_y_log,
-            horizon=TEST_HORIZON,
-            is_pce_series=is_pce,
+    outputs = payload["outputs"]
+    table = payload["table"]
+
+    # ARDL differencing was previously invisible in this mode — surface it.
+    ardl_out = next((o for o in outputs if o.method == "ARDL"), None)
+    if ardl_out is not None and "differenced" in (ardl_out.metadata or {}):
+        _render_diff_banner(ardl_out.metadata["differenced"])
+        st.caption(
+            f"ARDL order: p = {ardl_out.metadata.get('chosen_lags')} AR lag(s), "
+            f"q = {ardl_out.metadata.get('dl_order')} distributed lag(s) on log_pce "
+            f"(both chosen by BIC)."
         )
 
     fig = plot_horse_race(
@@ -302,11 +517,12 @@ else:
         outputs=outputs,
         title=f"All methods on {series_name} (log space)",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width='stretch')
 
     st.markdown("**Metrics (log space)**")
-    styled = table.set_index("Method").round(4)
-    st.dataframe(styled, use_container_width=True)
+    styled = _mark_conditional(table).set_index("Method").round(4)
+    st.dataframe(styled, width='stretch')
+    _render_footnote(list(table["Method"]))
 
     # Winners: lowest RMSE in-sample and out-of-sample (where available)
     is_valid = table.dropna(subset=["IS RMSE"])
@@ -321,11 +537,41 @@ else:
     oos_valid = table.dropna(subset=["OOS RMSE"])
     if not oos_valid.empty:
         oos_winner = oos_valid.loc[oos_valid["OOS RMSE"].idxmin()]
+        caveat = ""
+        if not is_pce and oos_winner["Method"] in CONDITIONAL_METHODS:
+            caveat = (
+                f"  \n⚠️ The winner is a conditional model — it was given the actual "
+                f"{backtest_years[0]}–{backtest_years[-1]} PCE path that the univariate "
+                "methods had to forecast. Do not read this as beating them outright."
+            )
         st.success(
             f"**Out-of-sample winner (lowest OOS RMSE): {oos_winner['Method']}** "
             f"— OOS RMSE = {oos_winner['OOS RMSE']:.4f}, "
-            f"OOS MAE = {oos_winner['OOS MAE']:.4f}"
+            f"OOS MAE = {oos_winner['OOS MAE']:.4f}{caveat}"
         )
+
+    # Benchmark comparison: who actually beat a random walk with drift?
+    bench = table[table["Method"] == NAIVE]
+    if not bench.empty and pd.notna(bench.iloc[0]["OOS RMSE"]):
+        bench_rmse = float(bench.iloc[0]["OOS RMSE"])
+        others = table[(table["Method"] != NAIVE) & table["OOS RMSE"].notna()]
+        beat = others[others["OOS RMSE"] < bench_rmse]["Method"].tolist()
+        lost = others[others["OOS RMSE"] >= bench_rmse]["Method"].tolist()
+        st.markdown(
+            f"**Versus the benchmark** (Naive RW+drift, OOS RMSE = {bench_rmse:.4f})"
+        )
+        if beat:
+            st.success(f"✅ Beat the benchmark: {', '.join(beat)}")
+        if lost:
+            st.error(
+                f"❌ Did **not** beat the benchmark: {', '.join(lost)} — "
+                "on this series their extra complexity buys nothing."
+            )
+        if not beat:
+            st.warning(
+                "No method beat a random walk with drift on this series. That is a "
+                "legitimate result worth reporting, not a bug."
+            )
 
     # Show any errors encountered
     errored = [o for o in outputs if o.metadata.get("error")]
@@ -334,23 +580,18 @@ else:
             for o in errored:
                 st.write(f"**{o.method}**: {o.metadata['error']}")
 
-    # 10-year true forecast — run all 7 on full sample
+    # 10-year true forecast — all 7 refit on the full sample
     st.markdown("---")
     st.subheader("10-year true forecast (refit on 1959–2025, project to 2035)")
-    projections: dict[str, pd.Series] = {}
-    progress = st.progress(0.0, text="Refitting on full sample...")
-    for i, m in enumerate(METHODS):
-        try:
-            projections[m] = _run_long_forecast(m, horizon=LONG_HORIZON)
-        except Exception as e:
-            st.warning(f"{m} long forecast failed: {e}")
-            projections[m] = pd.Series(dtype=float)
-        progress.progress((i + 1) / len(METHODS), text=f"Done: {m}")
-    progress.empty()
+    if not is_pce:
+        st.caption("OLS/ARDL PCE path: CBO growth rates chained onto the actual BEA 2025 level.")
+    projections = payload["projections"]
+    for m, err in payload["long_errors"].items():
+        st.warning(f"{m} long forecast failed: {err}")
 
     fig_long = plot_long_forecast(
         full_history_log=full_y_log,
         projections=projections,
         title=f"All methods — 10-year projection ({full_y_log.index[-1].year + 1}–{full_y_log.index[-1].year + LONG_HORIZON})",
     )
-    st.plotly_chart(fig_long, use_container_width=True)
+    st.plotly_chart(fig_long, width='stretch')
