@@ -15,7 +15,6 @@ from .nixtla_forecasters import (
     forecast_auto_ets,
     forecast_theta,
     forecast_lightgbm,
-    forecast_lstm,
     NixtlaResult,
 )
 from .metrics import in_sample_metrics, out_sample_metrics
@@ -24,7 +23,7 @@ from .model_spec import coef_table, fit_stats, summary_text
 NAIVE = "Naive RW+drift"
 
 # Benchmark first: everything after it has to justify its complexity.
-METHODS = [NAIVE, "OLS", "ARDL", "AutoARIMA", "AutoETS", "Theta", "LightGBM", "LSTM"]
+METHODS = [NAIVE, "OLS", "ARDL", "AutoARIMA", "AutoETS", "Theta", "LightGBM"]
 
 
 @dataclass
@@ -131,13 +130,12 @@ def run_method(
             },
         )
 
-    if method in ("AutoARIMA", "AutoETS", "Theta", "LightGBM", "LSTM"):
+    if method in ("AutoARIMA", "AutoETS", "Theta", "LightGBM"):
         fn = {
             "AutoARIMA": forecast_auto_arima,
             "AutoETS": forecast_auto_ets,
             "Theta": forecast_theta,
             "LightGBM": forecast_lightgbm,
-            "LSTM": forecast_lstm,
         }[method]
         res_n: NixtlaResult = fn(train_y_log, horizon)
         return ModelOutput(

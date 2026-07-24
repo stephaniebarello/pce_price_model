@@ -13,7 +13,29 @@ out-of-sample performance in a "horse race".
 4. **AutoETS** (statsforecast)
 5. **Dynamic Optimized Theta** (statsforecast)
 6. **LightGBM** (mlforecast, lags 1–3, first-differenced target)
-7. **LSTM** (neuralforecast)
+
+## App modes
+
+Three modes, along two axes — *what* is compared, and *how* accuracy is measured:
+
+| | one series | all 78 series |
+|---|---|---|
+| **one method** | Single Model | — |
+| **all methods** | Horse Race | Summary |
+
+Horse Race and Summary each take an **evaluation basis**:
+
+- **Fixed** — the 2024–25 backtest. Two observations, so one unusual year can
+  decide the winner. Fast.
+- **Rolling** — expanding-origin replay (~31 origins). Far more reliable.
+
+The 10-year projection renders on either basis, since it does not depend on how
+accuracy was scored.
+
+**LSTM was removed.** It was the weakest method in the race — beaten on every
+series by both OLS and ARDL, and losing to a naive random walk on 75% of them —
+while `torch` accounted for ~387 MB of a ~535 MB dependency tree and is the most
+common cause of Streamlit Cloud build failures. See git history to restore it.
 
 ## Rolling evaluation — why the fixed backtest isn't enough
 
@@ -220,7 +242,7 @@ project/
     ├── breaks.py            # PELT on standardized growth + DT/DU dummies
     ├── ols_forecaster.py    # OLS with supplied PCE path
     ├── ardl_forecaster.py   # full ARDL pipeline
-    ├── nixtla_forecasters.py# auto_arima, auto_ets, theta, lightgbm, lstm
+    ├── nixtla_forecasters.py# auto_arima, auto_ets, theta, lightgbm
     ├── horse_race.py        # orchestrator
     ├── metrics.py           # MAE / RMSE / alignment
     └── plots.py             # plotly charts
@@ -245,13 +267,9 @@ streamlit run app.py
 ## Notes
 
 - All modeling and plotting is in log space (`log(Fisher Price Index)`).
-- 65 training points is short for deep learning — LSTM and LightGBM results are
-  flagged in the UI as illustrative.
-- LSTM in-sample values come from `predict_insample`, filtered to one-step-ahead
-  rows to match the other methods. The first 8 observations (the input window)
-  are dropped: the LSTM has no full history there and its warmup predictions
-  would otherwise dominate the in-sample error.
-- Theta, LightGBM, and LSTM report no AIC/BIC — those methods do not expose a
+- 65 training points is short for tree ensembles — LightGBM results are flagged
+  in the UI as illustrative.
+- Theta and LightGBM report no AIC/BIC — those methods do not expose a
   likelihood, so the column is blank by construction rather than by omission.
 - Most categories run 1959–2025, but **Internet access (72) begins in 1987**
   (39 observations). PCE is aligned to each series by date, not by position.

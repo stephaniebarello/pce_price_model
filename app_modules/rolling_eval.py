@@ -31,7 +31,7 @@ from .horse_race import run_method, METHODS, NAIVE
 
 DEFAULT_MIN_TRAIN = 35     # ARDL fits ~10 parameters; fewer obs are unreliable
 SHOCK_START = 2020         # boundary for the calm / inflation-shock split
-SLOW_METHODS = ("LightGBM", "LSTM")
+SLOW_METHODS = ("LightGBM",)
 
 
 def default_methods(include_slow: bool = False) -> list[str]:

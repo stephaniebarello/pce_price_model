@@ -1,11 +1,19 @@
 """Streamlit app: BEA PCE Fisher Price Index forecasting.
 
-Two modes:
-1. Single Model: fit one of seven methods on a chosen series, show fit/forecast + diagnostics.
-2. Horse Race: fit all seven methods, compare OOS performance.
+Three modes, organised along two axes — WHAT is compared, and HOW accuracy is
+measured:
 
-Both modes also render a 10-year TRUE forecast (refit on the full 1959-2025 sample,
-project to 2035).
+1. Single Model  — one method on one series, with its full specification.
+2. Horse Race    — every method on one series.
+3. Summary       — every method across every series.
+
+Horse Race and Summary each take an evaluation basis:
+  * fixed   — the 2024-25 backtest. Two observations, so one unusual year can
+              decide the winner.
+  * rolling — expanding-origin replay (~31 origins). Far more reliable.
+
+Every mode also renders a 10-year TRUE forecast (refit on the full 1959-2025
+sample, project to 2035), independent of how accuracy was scored.
 """
 
 from __future__ import annotations
@@ -90,11 +98,11 @@ with st.sidebar:
     st.header("Configuration")
     mode = st.radio(
         "Mode",
-        options=["Single Model", "Horse Race", "Rolling Evaluation", "Summary (all series)"],
+        options=["Single Model", "Horse Race", "Summary (all series)"],
         help=(
-            "Single Model fits one method. Horse Race fits all methods on the "
-            "fixed 2024–25 split. Rolling Evaluation replays history across many "
-            "origins for one series. Summary aggregates across every series."
+            "Single Model fits one method on one series. Horse Race compares every "
+            "method on one series. Summary aggregates across every series. Horse Race "
+            "and Summary both let you choose how accuracy is measured."
         ),
     )
 
@@ -107,12 +115,48 @@ with st.sidebar:
 
     method = None
     roll_min_train = DEFAULT_MIN_TRAIN
-    roll_slow = False
+    hr_basis = BASIS_FIXED
+    hr_slow = False
     sum_basis = BASIS_FIXED
     sum_n = len(series_options)
     sum_slow = False
+
+
+    def _basis_label(b: str) -> str:
+        return ("Fixed 2024–25 backtest (fast)" if b == BASIS_FIXED
+                else "Rolling origins (reliable, slow)")
+
     if mode == "Single Model":
         method = st.selectbox("Method", options=METHODS, index=0)
+    elif mode == "Horse Race":
+        hr_basis = st.radio(
+            "Evaluation basis",
+            options=[BASIS_FIXED, BASIS_ROLLING],
+            format_func=_basis_label,
+            help=(
+                "Fixed scores every method on the 2 observations in 2024–25, so one "
+                "unusual year can decide the winner. Rolling replays ~31 origins "
+                "through history — far more reliable. The 10-year projection is shown "
+                "either way."
+            ),
+        )
+        if hr_basis == BASIS_ROLLING:
+            roll_min_train = st.slider(
+                "Minimum training years", min_value=25, max_value=45,
+                value=DEFAULT_MIN_TRAIN, step=1,
+                help=(
+                    "Training years before the first origin. All methods run at 25, "
+                    "but ARDL fits ~10 parameters, so fewer than ~35 observations "
+                    "gives unreliable coefficients. Lower = more origins, noisier fits."
+                ),
+            )
+        hr_slow = st.checkbox(
+            "Include LightGBM (slower)", value=False,
+            help=(
+                "LightGBM is the only remaining method with a noticeable fit cost. "
+                "On the rolling basis it refits at every origin."
+            ),
+        )
     elif mode == "Summary (all series)":
         sum_basis = st.radio(
             "Evaluation basis",
@@ -133,24 +177,9 @@ with st.sidebar:
             help="Lower this to preview quickly before running the full set.",
         )
         sum_slow = st.checkbox(
-            "Include LightGBM + LSTM (much slower)", value=False,
-            help="The LSTM retrains for every series, and for every origin on the rolling basis.",
+            "Include LightGBM (slower)", value=False,
+            help="LightGBM refits for every series, and for every origin on the rolling basis.",
         )
-    elif mode == "Rolling Evaluation":
-        roll_min_train = st.slider(
-            "Minimum training years", min_value=25, max_value=45,
-            value=DEFAULT_MIN_TRAIN, step=1,
-            help=(
-                "Training years before the first origin. All methods run at 25, "
-                "but ARDL fits ~10 parameters, so fewer than ~35 observations "
-                "gives unreliable coefficients. Lower = more origins, noisier fits."
-            ),
-        )
-        roll_slow = st.checkbox(
-            "Include LightGBM + LSTM (slow)", value=False,
-            help="Adds roughly a minute per run; the LSTM retrains at every origin.",
-        )
-
     st.markdown("---")
     st.caption(
         f"**Fixed split:** train ≤ {TRAIN_END_YEAR} · test {TRAIN_END_YEAR + 1}–{TRAIN_END_YEAR + TEST_HORIZON} (h={TEST_HORIZON})."
@@ -511,13 +540,13 @@ def _run_long_forecast(method: str, horizon: int = LONG_HORIZON) -> pd.Series:
 #
 # Fitting happens ONLY when the cached payload is empty. Streamlit reruns the
 # whole script on every widget interaction, so without this the app would refit
-# all seven methods — including training the LSTM from scratch — on every click.
+# every method from scratch on every click.
 # ---------------------------------------------------------------------------
 if "last_run_key" not in st.session_state:
     st.session_state["last_run_key"] = None
     st.session_state["result"] = None
 
-run_key = (mode, series_name, method, roll_min_train, roll_slow,
+run_key = (mode, series_name, method, hr_basis, roll_min_train, hr_slow,
            sum_basis, sum_n, sum_slow)
 
 if run_clicked:
@@ -563,25 +592,58 @@ def _compute_single() -> dict:
 
 
 def _compute_race() -> dict:
-    """Fit all seven methods on the backtest split, then refit on the full sample."""
-    payload: dict = {"outputs": None, "table": None, "projections": {},
-                     "long_errors": {}}
-    with st.spinner("Fitting all 7 methods..."):
-        outputs, table = run_horse_race(
-            train_y_log=train_y_log,
-            train_pce_log=train_pce_log,
-            test_y_log=test_y_log,
-            horizon=TEST_HORIZON,
-            future_pce_log=backtest_pce_log,
-            is_pce_series=is_pce,
-        )
-    payload["outputs"] = outputs
-    payload["table"] = table
+    """Score every method on one series, then refit on the full sample.
+
+    Accuracy comes from either the fixed 2024-25 split or an expanding-origin
+    replay; the 10-year projection is produced either way, since it does not
+    depend on how accuracy was measured.
+    """
+    methods = default_methods(include_slow=hr_slow)
+    payload: dict = {
+        "basis": hr_basis, "methods": methods,
+        "outputs": None, "table": None,          # fixed basis
+        "df": None, "error": None,               # rolling basis
+        "projections": {}, "long_errors": {},
+    }
+
+    if hr_basis == BASIS_ROLLING:
+        bar = st.progress(0.0, text="Replaying history...")
+
+        def _tick(frac: float, label: str) -> None:
+            bar.progress(min(frac, 1.0), text=f"Replaying history — {label}")
+
+        try:
+            payload["df"] = rolling_evaluate(
+                y_log=full_y_log,
+                pce_log=full_pce_log,
+                horizon=TEST_HORIZON,
+                min_train=roll_min_train,
+                methods=methods,
+                is_pce_series=is_pce,
+                progress_cb=_tick,
+            )
+        except Exception as e:
+            payload["error"] = str(e)
+        finally:
+            bar.empty()
+    else:
+        with st.spinner(f"Fitting {len(methods)} methods..."):
+            outputs, table = run_horse_race(
+                train_y_log=train_y_log,
+                train_pce_log=train_pce_log,
+                test_y_log=test_y_log,
+                horizon=TEST_HORIZON,
+                methods=methods,
+                future_pce_log=backtest_pce_log,
+                is_pce_series=is_pce,
+            )
+        payload["outputs"] = outputs
+        payload["table"] = table
 
     projections: dict[str, pd.Series] = {}
     progress = st.progress(0.0, text="Refitting on the full sample...")
-    for i, m in enumerate(METHODS):
-        if not cbo_ok and not is_pce and m in ("OLS", "ARDL"):
+    for i, m in enumerate(methods):
+        if not cbo_ok and not is_pce and m in CONDITIONAL_METHODS:
             payload["long_errors"][m] = cbo_msg
             projections[m] = pd.Series(dtype=float)
         else:
@@ -590,36 +652,9 @@ def _compute_race() -> dict:
             except Exception as e:
                 payload["long_errors"][m] = str(e)
                 projections[m] = pd.Series(dtype=float)
-        progress.progress((i + 1) / len(METHODS), text=f"Done: {m}")
+        progress.progress((i + 1) / len(methods), text=f"Done: {m}")
     progress.empty()
     payload["projections"] = projections
-    return payload
-
-
-def _compute_rolling() -> dict:
-    """Replay history: fit at every origin from `roll_min_train` onward."""
-    payload: dict = {"df": None, "methods": [], "error": None}
-    methods = default_methods(include_slow=roll_slow)
-    payload["methods"] = methods
-    bar = st.progress(0.0, text="Replaying history...")
-
-    def _tick(frac: float, label: str) -> None:
-        bar.progress(min(frac, 1.0), text=f"Replaying history — {label}")
-
-    try:
-        payload["df"] = rolling_evaluate(
-            y_log=full_y_log,
-            pce_log=full_pce_log,
-            horizon=TEST_HORIZON,
-            min_train=roll_min_train,
-            methods=methods,
-            is_pce_series=is_pce,
-            progress_cb=_tick,
-        )
-    except Exception as e:
-        payload["error"] = str(e)
-    finally:
-        bar.empty()
     return payload
 
 
@@ -658,8 +693,6 @@ if st.session_state["result"] is None:
         st.session_state["result"] = _compute_single()
     elif mode == "Horse Race":
         st.session_state["result"] = _compute_race()
-    elif mode == "Rolling Evaluation":
-        st.session_state["result"] = _compute_rolling()
     else:
         st.session_state["result"] = _compute_summary()
 
@@ -737,109 +770,224 @@ if mode == "Single Model":
 # Horse Race mode
 # ---------------------------------------------------------------------------
 elif mode == "Horse Race":
-    st.subheader(f"Horse race — {series_name}")
+    _rolling = payload["basis"] == BASIS_ROLLING
+    st.subheader(
+        f"Horse race — {series_name}"
+        + ("  ·  rolling origins" if _rolling else "  ·  fixed 2024–25 split")
+    )
     st.warning(
-        "⚠ Small-sample caveat: only 65 training observations. Results from "
-        "**LSTM** and **LightGBM** can be unstable on data this short; treat "
-        "them as illustrative rather than authoritative."
+        "⚠ Small-sample caveat: only 65 training observations. **LightGBM** can be "
+        "unstable on data this short; treat it as illustrative rather than authoritative."
     )
 
-    outputs = payload["outputs"]
-    table = payload["table"]
 
-    # ARDL differencing was previously invisible in this mode — surface it.
-    ardl_out = next((o for o in outputs if o.method == "ARDL"), None)
-    if ardl_out is not None and "differenced" in (ardl_out.metadata or {}):
-        _render_diff_banner(ardl_out.metadata["differenced"])
-        st.caption(
-            f"ARDL order: p = {ardl_out.metadata.get('chosen_lags')} AR lag(s), "
-            f"q = {ardl_out.metadata.get('dl_order')} distributed lag(s) on log_pce "
-            f"(both chosen by BIC)."
-        )
-
-    fig = plot_horse_race(
-        train_y_log=train_y_log,
-        test_y_log=test_y_log,
-        outputs=outputs,
-        title=f"All methods on {series_name} (log space)",
-    )
-    st.plotly_chart(fig, width='stretch')
-
-    st.markdown("**Metrics (log space)**")
-    styled = _mark_conditional(table).set_index("Method").round(4)
-    st.dataframe(styled, width='stretch')
-    _render_footnote(list(table["Method"]))
-
-    # Winners: lowest RMSE in-sample and out-of-sample (where available)
-    is_valid = table.dropna(subset=["IS RMSE"])
-    if not is_valid.empty:
-        is_winner = is_valid.loc[is_valid["IS RMSE"].idxmin()]
+    if payload["basis"] == BASIS_FIXED:
+        outputs = payload["outputs"]
+        table = payload["table"]
         st.info(
-            f"**In-sample winner (lowest IS RMSE): {is_winner['Method']}** "
-            f"— IS RMSE = {is_winner['IS RMSE']:.4f}, "
-            f"IS MAE = {is_winner['IS MAE']:.4f}"
+            "Scored on the **fixed 2024–25 split — 2 observations**. One unusual year can "
+            "decide the winner here; switch the evaluation basis to **Rolling origins** in "
+            "the sidebar for a ranking you can rely on."
         )
 
-    oos_valid = table.dropna(subset=["OOS RMSE"])
-    if not oos_valid.empty:
-        oos_winner = oos_valid.loc[oos_valid["OOS RMSE"].idxmin()]
-        caveat = ""
-        if not is_pce and oos_winner["Method"] in CONDITIONAL_METHODS:
-            caveat = (
-                f"  \n⚠️ The winner is a conditional model — it was given the actual "
-                f"{backtest_years[0]}–{backtest_years[-1]} PCE path that the univariate "
-                "methods had to forecast. Do not read this as beating them outright."
+        # ARDL differencing was previously invisible in this mode — surface it.
+        ardl_out = next((o for o in outputs if o.method == "ARDL"), None)
+        if ardl_out is not None and "differenced" in (ardl_out.metadata or {}):
+            _render_diff_banner(ardl_out.metadata["differenced"])
+            st.caption(
+                f"ARDL order: p = {ardl_out.metadata.get('chosen_lags')} AR lag(s), "
+                f"q = {ardl_out.metadata.get('dl_order')} distributed lag(s) on log_pce "
+                f"(both chosen by BIC)."
             )
-        st.success(
-            f"**Out-of-sample winner (lowest OOS RMSE): {oos_winner['Method']}** "
-            f"— OOS RMSE = {oos_winner['OOS RMSE']:.4f}, "
-            f"OOS MAE = {oos_winner['OOS MAE']:.4f}{caveat}"
-        )
 
-    # Click-to-inspect specifications. A modal keeps this page from growing an
-    # inline coefficient table for every structural model.
-    inspectable = [o for o in outputs
-                   if o.method in CONDITIONAL_METHODS
-                   and isinstance((o.metadata or {}).get("coef_table"), pd.DataFrame)
-                   and not o.metadata["coef_table"].empty]
-    if inspectable:
-        st.markdown("**Inspect a model specification**")
-        cols = st.columns(len(inspectable) + 2)
-        for col, o in zip(cols, inspectable):
-            if col.button(f"🔍 {o.method}", key=f"spec_{o.method}", width='stretch'):
-                _spec_dialog(o)
-
-    # Benchmark comparison: who actually beat a random walk with drift?
-    bench = table[table["Method"] == NAIVE]
-    if not bench.empty and pd.notna(bench.iloc[0]["OOS RMSE"]):
-        bench_rmse = float(bench.iloc[0]["OOS RMSE"])
-        others = table[(table["Method"] != NAIVE) & table["OOS RMSE"].notna()]
-        beat = others[others["OOS RMSE"] < bench_rmse]["Method"].tolist()
-        lost = others[others["OOS RMSE"] >= bench_rmse]["Method"].tolist()
-        st.markdown(
-            f"**Versus the benchmark** (Naive RW+drift, OOS RMSE = {bench_rmse:.4f})"
+        fig = plot_horse_race(
+            train_y_log=train_y_log,
+            test_y_log=test_y_log,
+            outputs=outputs,
+            title=f"All methods on {series_name} (log space)",
         )
-        if beat:
-            st.success(f"✅ Beat the benchmark: {', '.join(beat)}")
-        if lost:
-            st.error(
-                f"❌ Did **not** beat the benchmark: {', '.join(lost)} — "
-                "on this series their extra complexity buys nothing."
+        st.plotly_chart(fig, width='stretch')
+
+        st.markdown("**Metrics (log space)**")
+        styled = _mark_conditional(table).set_index("Method").round(4)
+        st.dataframe(styled, width='stretch')
+        _render_footnote(list(table["Method"]))
+
+        # Winners: lowest RMSE in-sample and out-of-sample (where available)
+        is_valid = table.dropna(subset=["IS RMSE"])
+        if not is_valid.empty:
+            is_winner = is_valid.loc[is_valid["IS RMSE"].idxmin()]
+            st.info(
+                f"**In-sample winner (lowest IS RMSE): {is_winner['Method']}** "
+                f"— IS RMSE = {is_winner['IS RMSE']:.4f}, "
+                f"IS MAE = {is_winner['IS MAE']:.4f}"
             )
-        if not beat:
+
+        oos_valid = table.dropna(subset=["OOS RMSE"])
+        if not oos_valid.empty:
+            oos_winner = oos_valid.loc[oos_valid["OOS RMSE"].idxmin()]
+            caveat = ""
+            if not is_pce and oos_winner["Method"] in CONDITIONAL_METHODS:
+                caveat = (
+                    f"  \n⚠️ The winner is a conditional model — it was given the actual "
+                    f"{backtest_years[0]}–{backtest_years[-1]} PCE path that the univariate "
+                    "methods had to forecast. Do not read this as beating them outright."
+                )
+            st.success(
+                f"**Out-of-sample winner (lowest OOS RMSE): {oos_winner['Method']}** "
+                f"— OOS RMSE = {oos_winner['OOS RMSE']:.4f}, "
+                f"OOS MAE = {oos_winner['OOS MAE']:.4f}{caveat}"
+            )
+
+        # Click-to-inspect specifications. A modal keeps this page from growing an
+        # inline coefficient table for every structural model.
+        inspectable = [o for o in outputs
+                       if o.method in CONDITIONAL_METHODS
+                       and isinstance((o.metadata or {}).get("coef_table"), pd.DataFrame)
+                       and not o.metadata["coef_table"].empty]
+        if inspectable:
+            st.markdown("**Inspect a model specification**")
+            cols = st.columns(len(inspectable) + 2)
+            for col, o in zip(cols, inspectable):
+                if col.button(f"🔍 {o.method}", key=f"spec_{o.method}", width='stretch'):
+                    _spec_dialog(o)
+
+        # Benchmark comparison: who actually beat a random walk with drift?
+        bench = table[table["Method"] == NAIVE]
+        if not bench.empty and pd.notna(bench.iloc[0]["OOS RMSE"]):
+            bench_rmse = float(bench.iloc[0]["OOS RMSE"])
+            others = table[(table["Method"] != NAIVE) & table["OOS RMSE"].notna()]
+            beat = others[others["OOS RMSE"] < bench_rmse]["Method"].tolist()
+            lost = others[others["OOS RMSE"] >= bench_rmse]["Method"].tolist()
+            st.markdown(
+                f"**Versus the benchmark** (Naive RW+drift, OOS RMSE = {bench_rmse:.4f})"
+            )
+            if beat:
+                st.success(f"✅ Beat the benchmark: {', '.join(beat)}")
+            if lost:
+                st.error(
+                    f"❌ Did **not** beat the benchmark: {', '.join(lost)} — "
+                    "on this series their extra complexity buys nothing."
+                )
+            if not beat:
+                st.warning(
+                    "No method beat a random walk with drift on this series. That is a "
+                    "legitimate result worth reporting, not a bug."
+                )
+
+        # Show any errors encountered
+        errored = [o for o in outputs if o.metadata.get("error")]
+        if errored:
+            with st.expander(f"{len(errored)} method(s) errored", expanded=False):
+                for o in errored:
+                    st.write(f"**{o.method}**: {o.metadata['error']}")
+
+
+    else:
+        if payload["error"]:
+            st.error(payload["error"])
+            st.stop()
+
+        df = payload["df"]
+        methods = payload["methods"]
+        if df is None or df.empty:
+            st.error("No forecasts were produced. Try lowering the minimum training years.")
+            st.stop()
+
+        n_org = df["origin"].nunique()
+        per_method = len(df) // max(len(methods), 1)
+        st.caption(
+            f"Trained at **{n_org} origins** ({df['origin'].min()}–{df['origin'].max()}), "
+            f"forecasting h=1…{TEST_HORIZON} at each. That is **{per_method} forecast "
+            f"observations per method**, versus **{TEST_HORIZON}** in the fixed backtest."
+        )
+
+        if n_org < 10:
             st.warning(
-                "No method beat a random walk with drift on this series. That is a "
-                "legitimate result worth reporting, not a bug."
+                f"⚠ Only **{n_org} origins** available — this series is too short "
+                f"(starts {full_y_log.index[0].year}) for the rolling evaluation to be much "
+                "more reliable than the fixed backtest. Lower the minimum training years to "
+                "gain origins, at the cost of shakier coefficient estimates."
             )
 
-    # Show any errors encountered
-    errored = [o for o in outputs if o.metadata.get("error")]
-    if errored:
-        with st.expander(f"{len(errored)} method(s) errored", expanded=False):
-            for o in errored:
-                st.write(f"**{o.method}**: {o.metadata['error']}")
+        summary = summarize(df, methods)
+        era = summarize_by_era(df, methods, shock_start=SHOCK_START)
+        if not era.empty:
+            empty_eras = [c for c in era.columns if c != "Method" and era[c].isna().all()]
+            if empty_eras:
+                st.info(
+                    "All origins fall in one regime, so the era split is not informative here "
+                    f"(no data for: {', '.join(empty_eras)})."
+                )
 
-    # 10-year true forecast — all 7 refit on the full sample
+        st.markdown("**Pooled accuracy across all origins (log space, best first)**")
+        st.dataframe(summary.set_index("Method").round(4), width='stretch')
+        _render_footnote(list(summary["Method"]))
+
+        beat, lost, bench_rmse = beats_benchmark(summary)
+        if np.isfinite(bench_rmse):
+            st.markdown(f"**Versus the benchmark** (Naive RW+drift, RMSE = {bench_rmse:.4f})")
+            if beat:
+                st.success(f"✅ Beat the benchmark over {n_org} origins: {', '.join(beat)}")
+            if lost:
+                st.error(f"❌ Did **not** beat the benchmark: {', '.join(lost)}")
+            if not beat:
+                st.warning(
+                    "No method beat a random walk with drift across the full history. "
+                    "That is a legitimate finding, not a bug."
+                )
+
+        st.markdown("---")
+        st.subheader("Does the ranking hold up across regimes?")
+        if not era.empty:
+            st.plotly_chart(
+                plot_rolling_by_era(era, title=f"RMSE by era — {series_name}"),
+                width='stretch',
+            )
+            st.dataframe(era.set_index("Method").round(4), width='stretch')
+            cols = [c for c in era.columns if c != "Method"]
+            if len(cols) == 2 and era[cols].notna().all(axis=None):
+                w_calm = era.loc[era[cols[0]].idxmin(), "Method"]
+                w_shock = era.loc[era[cols[1]].idxmin(), "Method"]
+                if w_calm != w_shock:
+                    st.warning(
+                        f"⚠ **The ranking flips.** {w_calm} wins in the calm period but "
+                        f"{w_shock} wins during the inflation shock. A single-origin backtest "
+                        "cannot detect this — and the 10-year projection starts from the "
+                        "post-shock regime."
+                    )
+                else:
+                    st.info(f"**{w_calm}** wins in both regimes — the ranking is stable here.")
+
+        st.plotly_chart(
+            plot_rolling_over_time(
+                df, title=f"RMSE by target year — {series_name}", shock_start=SHOCK_START
+            ),
+            width='stretch',
+        )
+
+        with st.expander("What this does, and what it can't tell you", expanded=False):
+            st.markdown(
+                f"""
+**How it works.** For each origin year T from {df['origin'].min()} to {df['origin'].max()},
+the model is fitted on 1959–T and asked to forecast T+1…T+{TEST_HORIZON}, then scored
+against what actually happened. The training window **expands** — it always starts at
+1959 and grows by a year each time — because {len(full_y_log)} annual observations are
+too few to discard early history.
+
+**Why bother.** The fixed backtest scores every method on {TEST_HORIZON} observations,
+where one unusual year decides the winner. This uses {per_method}.
+
+**Limitations.**
+- *Pseudo* out-of-sample: the BEA file is the current vintage, so each origin sees
+  revised figures it could not have had at the time. A true real-time test needs data vintages.
+- OLS and ARDL remain conditional on the actual PCE path at every origin.
+- Skill at h=1–{TEST_HORIZON} says little about the 10-year projection.
+"""
+            )
+
+
+    # --- 10-year projection: shown on both evaluation bases ----------------
     st.markdown("---")
     st.subheader("10-year true forecast (refit on 1959–2025, project to 2035)")
     if not is_pce:
@@ -857,113 +1005,6 @@ elif mode == "Horse Race":
     st.plotly_chart(fig_long, width='stretch')
     _render_trend_caption()
 
-# ---------------------------------------------------------------------------
-# Rolling Evaluation mode
-# ---------------------------------------------------------------------------
-elif mode == "Rolling Evaluation":
-    st.subheader(f"Rolling evaluation — {series_name}")
-
-    if payload["error"]:
-        st.error(payload["error"])
-        st.stop()
-
-    df = payload["df"]
-    methods = payload["methods"]
-    if df is None or df.empty:
-        st.error("No forecasts were produced. Try lowering the minimum training years.")
-        st.stop()
-
-    n_org = df["origin"].nunique()
-    per_method = len(df) // max(len(methods), 1)
-    st.caption(
-        f"Trained at **{n_org} origins** ({df['origin'].min()}–{df['origin'].max()}), "
-        f"forecasting h=1…{TEST_HORIZON} at each. That is **{per_method} forecast "
-        f"observations per method**, versus **{TEST_HORIZON}** in the fixed backtest."
-    )
-
-    if n_org < 10:
-        st.warning(
-            f"⚠ Only **{n_org} origins** available — this series is too short "
-            f"(starts {full_y_log.index[0].year}) for the rolling evaluation to be much "
-            "more reliable than the fixed backtest. Lower the minimum training years to "
-            "gain origins, at the cost of shakier coefficient estimates."
-        )
-
-    summary = summarize(df, methods)
-    era = summarize_by_era(df, methods, shock_start=SHOCK_START)
-    if not era.empty:
-        empty_eras = [c for c in era.columns if c != "Method" and era[c].isna().all()]
-        if empty_eras:
-            st.info(
-                "All origins fall in one regime, so the era split is not informative here "
-                f"(no data for: {', '.join(empty_eras)})."
-            )
-
-    st.markdown("**Pooled accuracy across all origins (log space, best first)**")
-    st.dataframe(summary.set_index("Method").round(4), width='stretch')
-    _render_footnote(list(summary["Method"]))
-
-    beat, lost, bench_rmse = beats_benchmark(summary)
-    if np.isfinite(bench_rmse):
-        st.markdown(f"**Versus the benchmark** (Naive RW+drift, RMSE = {bench_rmse:.4f})")
-        if beat:
-            st.success(f"✅ Beat the benchmark over {n_org} origins: {', '.join(beat)}")
-        if lost:
-            st.error(f"❌ Did **not** beat the benchmark: {', '.join(lost)}")
-        if not beat:
-            st.warning(
-                "No method beat a random walk with drift across the full history. "
-                "That is a legitimate finding, not a bug."
-            )
-
-    st.markdown("---")
-    st.subheader("Does the ranking hold up across regimes?")
-    if not era.empty:
-        st.plotly_chart(
-            plot_rolling_by_era(era, title=f"RMSE by era — {series_name}"),
-            width='stretch',
-        )
-        st.dataframe(era.set_index("Method").round(4), width='stretch')
-        cols = [c for c in era.columns if c != "Method"]
-        if len(cols) == 2 and era[cols].notna().all(axis=None):
-            w_calm = era.loc[era[cols[0]].idxmin(), "Method"]
-            w_shock = era.loc[era[cols[1]].idxmin(), "Method"]
-            if w_calm != w_shock:
-                st.warning(
-                    f"⚠ **The ranking flips.** {w_calm} wins in the calm period but "
-                    f"{w_shock} wins during the inflation shock. A single-origin backtest "
-                    "cannot detect this — and the 10-year projection starts from the "
-                    "post-shock regime."
-                )
-            else:
-                st.info(f"**{w_calm}** wins in both regimes — the ranking is stable here.")
-
-    st.plotly_chart(
-        plot_rolling_over_time(
-            df, title=f"RMSE by target year — {series_name}", shock_start=SHOCK_START
-        ),
-        width='stretch',
-    )
-
-    with st.expander("What this does, and what it can't tell you", expanded=False):
-        st.markdown(
-            f"""
-**How it works.** For each origin year T from {df['origin'].min()} to {df['origin'].max()},
-the model is fitted on 1959–T and asked to forecast T+1…T+{TEST_HORIZON}, then scored
-against what actually happened. The training window **expands** — it always starts at
-1959 and grows by a year each time — because {len(full_y_log)} annual observations are
-too few to discard early history.
-
-**Why bother.** The fixed backtest scores every method on {TEST_HORIZON} observations,
-where one unusual year decides the winner. This uses {per_method}.
-
-**Limitations.**
-- *Pseudo* out-of-sample: the BEA file is the current vintage, so each origin sees
-  revised figures it could not have had at the time. A true real-time test needs data vintages.
-- OLS and ARDL remain conditional on the actual PCE path at every origin.
-- Skill at h=1–{TEST_HORIZON} says little about the 10-year projection.
-"""
-        )
 
 # ---------------------------------------------------------------------------
 # Summary mode — aggregate across every series

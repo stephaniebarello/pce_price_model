@@ -8,21 +8,17 @@ scipy>=1.10
 ruptures>=1.1
 statsforecast>=1.7
 mlforecast>=0.12
-neuralforecast>=1.7
 utilsforecast>=0.1
 lightgbm>=4.0
-torch>=2.0
+
+# torch + neuralforecast were dropped along with the LSTM. They accounted for
+# ~387 MB of a ~535 MB dependency tree, and on Linux the default PyPI torch
+# wheel additionally pulls the CUDA build and several GB of nvidia-* packages,
+# which is the most common way to exceed Streamlit Community Cloud's limits.
+# The LSTM was also the weakest method in the horse race, beaten on every
+# series by both OLS and ARDL. See git history to restore it.
 
 # lightgbm needs an OpenMP runtime, which is not pip-installable.
 #   macOS  : conda install -c conda-forge llvm-openmp   (or: brew install libomp)
 #   Linux  : the libgomp1 apt package — see packages.txt, which Streamlit
 #            Community Cloud installs automatically.
-#
-# Deploying to Streamlit Community Cloud: on Linux the default PyPI `torch`
-# wheel pulls the CUDA build and several GB of nvidia-* packages, which can
-# exceed the resource limits. If the build fails or the app runs out of memory,
-# pin the CPU build by replacing the torch line above with:
-#   --extra-index-url https://download.pytorch.org/whl/cpu
-#   torch>=2.0
-# Dropping torch + neuralforecast entirely is also reasonable — the LSTM is the
-# heaviest dependency and the weakest method in the horse race.

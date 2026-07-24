@@ -15,7 +15,6 @@ _MODEL_COLORS = {
     "AutoETS":   "#d62728",
     "Theta":     "#9467bd",
     "LightGBM":  "#8c564b",
-    "LSTM":      "#17becf",
     "Actual":    "#222222",
 }
 
