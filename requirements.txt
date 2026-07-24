@@ -1,15 +1,24 @@
 streamlit>=1.32
 pandas>=2.0
-numpy>=1.24
 openpyxl>=3.1          # reading cbo_projections.xlsx
 plotly>=5.18
 statsmodels>=0.14
 scipy>=1.10
 ruptures>=1.1
-statsforecast>=1.7
-mlforecast>=0.12
+mlforecast>=1.0
 utilsforecast>=0.1
 lightgbm>=4.0
+
+# The numpy ceiling is REQUIRED, not cosmetic.
+# statsforecast depends on numba, and numba pins numpy<2.4 — but statsforecast
+# itself only asks for numpy>=1.21.6, with no upper bound. Without the ceiling
+# below, a fresh install (e.g. a Streamlit Cloud build) resolves to the newest
+# numpy, numba then fails to import, and because statsforecast is imported
+# inside the forecast functions the failure surfaces as AutoARIMA, AutoETS and
+# Theta "failing" while every other method works. Verified against numpy 2.3.5
+# with statsforecast 2.0.3 and numba 0.62.1.
+numpy>=1.24,<2.4
+statsforecast>=2.0     # 1.x exposes a different internal fitted-values API
 
 # torch + neuralforecast were dropped along with the LSTM. They accounted for
 # ~387 MB of a ~535 MB dependency tree, and on Linux the default PyPI torch

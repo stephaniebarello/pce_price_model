@@ -51,11 +51,17 @@ def rolling_evaluate(
     methods: Sequence[str] | None = None,
     is_pce_series: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
+    errors_out: dict | None = None,
 ) -> pd.DataFrame:
     """Run the expanding-window evaluation.
 
     Returns one row per (origin, target year, horizon step, method) with the
     forecast, the actual, and the error in log space.
+
+    ``errors_out``, if given, is populated as {method: (n_failed, last_message)}.
+    A method that raises at every origin would otherwise vanish from the results
+    with no indication that anything went wrong — which is exactly what happened
+    when the statsforecast methods failed in a deployment but not locally.
     """
     methods = list(methods) if methods is not None else default_methods()
     y = y_log.dropna()
@@ -85,10 +91,16 @@ def rolling_evaluate(
                     m, train_y, train_pce, horizon,
                     future_pce_log=future_pce, is_pce_series=is_pce_series,
                 )
-            except Exception:
+            except Exception as e:
+                if errors_out is not None:
+                    n, _ = errors_out.get(m, (0, ""))
+                    errors_out[m] = (n + 1, f"{type(e).__name__}: {e}")
                 continue
             fc = out.forecast_log
             if len(fc) < horizon:
+                if errors_out is not None:
+                    n, _ = errors_out.get(m, (0, ""))
+                    errors_out[m] = (n + 1, f"returned {len(fc)} of {horizon} forecast steps")
                 continue
             for h in range(horizon):
                 pred = float(fc.iloc[h])

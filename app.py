@@ -602,7 +602,7 @@ def _compute_race() -> dict:
     payload: dict = {
         "basis": hr_basis, "methods": methods,
         "outputs": None, "table": None,          # fixed basis
-        "df": None, "error": None,               # rolling basis
+        "df": None, "error": None, "roll_errors": {},   # rolling basis
         "projections": {}, "long_errors": {},
     }
 
@@ -612,6 +612,7 @@ def _compute_race() -> dict:
         def _tick(frac: float, label: str) -> None:
             bar.progress(min(frac, 1.0), text=f"Replaying history — {label}")
 
+        roll_errors: dict = {}
         try:
             payload["df"] = rolling_evaluate(
                 y_log=full_y_log,
@@ -621,7 +622,9 @@ def _compute_race() -> dict:
                 methods=methods,
                 is_pce_series=is_pce,
                 progress_cb=_tick,
+                errors_out=roll_errors,
             )
+            payload["roll_errors"] = roll_errors
         except Exception as e:
             payload["error"] = str(e)
         finally:
@@ -879,7 +882,7 @@ elif mode == "Horse Race":
         # Show any errors encountered
         errored = [o for o in outputs if o.metadata.get("error")]
         if errored:
-            with st.expander(f"{len(errored)} method(s) errored", expanded=False):
+            with st.expander(f"⚠ {len(errored)} method(s) errored", expanded=True):
                 for o in errored:
                     st.write(f"**{o.method}**: {o.metadata['error']}")
 
@@ -895,8 +898,26 @@ elif mode == "Horse Race":
             st.error("No forecasts were produced. Try lowering the minimum training years.")
             st.stop()
 
+        produced = set(df["method"].unique())
+        missing = [m for m in methods if m not in produced]
+        roll_errors = payload.get("roll_errors") or {}
+        if missing:
+            st.error(
+                "**These methods produced no forecasts at all: "
+                f"{', '.join(missing)}.** They raised at every origin — this is a real "
+                "failure, not a benchmark loss. Details below."
+            )
+        if roll_errors:
+            with st.expander(
+                f"⚠ {len(roll_errors)} method(s) raised errors during the replay",
+                expanded=bool(missing),
+            ):
+                for m, (n, msg) in roll_errors.items():
+                    st.write(f"**{m}** — failed at {n} origin(s). Last error:")
+                    st.code(msg, language="text")
+
         n_org = df["origin"].nunique()
-        per_method = len(df) // max(len(methods), 1)
+        per_method = len(df) // max(len(df["method"].unique()), 1)
         st.caption(
             f"Trained at **{n_org} origins** ({df['origin'].min()}–{df['origin'].max()}), "
             f"forecasting h=1…{TEST_HORIZON} at each. That is **{per_method} forecast "
