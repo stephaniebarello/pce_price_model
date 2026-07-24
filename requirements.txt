@@ -13,8 +13,16 @@ utilsforecast>=0.1
 lightgbm>=4.0
 torch>=2.0
 
-# macOS note: lightgbm also needs the libomp.dylib shared library at runtime.
-# It is NOT pip-installable. In a conda env run:
-#   conda install -c conda-forge llvm-openmp
-# or with Homebrew:
-#   brew install libomp
+# lightgbm needs an OpenMP runtime, which is not pip-installable.
+#   macOS  : conda install -c conda-forge llvm-openmp   (or: brew install libomp)
+#   Linux  : the libgomp1 apt package — see packages.txt, which Streamlit
+#            Community Cloud installs automatically.
+#
+# Deploying to Streamlit Community Cloud: on Linux the default PyPI `torch`
+# wheel pulls the CUDA build and several GB of nvidia-* packages, which can
+# exceed the resource limits. If the build fails or the app runs out of memory,
+# pin the CPU build by replacing the torch line above with:
+#   --extra-index-url https://download.pytorch.org/whl/cpu
+#   torch>=2.0
+# Dropping torch + neuralforecast entirely is also reasonable — the LSTM is the
+# heaviest dependency and the weakest method in the horse race.
