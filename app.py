@@ -44,6 +44,7 @@ from app_modules.rolling_eval import (
     SHOCK_START,
 )
 from app_modules.trends import fit_log_trend, annual_growth_pct
+from app_modules.model_spec import significant_terms
 from app_modules.summary_eval import (
     evaluate_series_set,
     summary_table,
@@ -282,6 +283,68 @@ def _render_breakpoints(pelt_dates, ls_dates) -> None:
             )
 
 
+def _render_spec(out: ModelOutput, show_diff_warning: bool = True) -> None:
+    """Coefficients with inference, plus fit statistics and the raw summary.
+
+    ``show_diff_warning`` is turned off where the caller already displays the
+    differencing banner, so the caution appears once rather than twice.
+    """
+    md = out.metadata or {}
+    tbl = md.get("coef_table")
+    if tbl is None or not isinstance(tbl, pd.DataFrame) or tbl.empty:
+        st.info("No coefficient table available for this method.")
+        return
+
+    differenced = bool(md.get("differenced"))
+    if differenced and show_diff_warning:
+        st.warning(
+            "**Estimated in first differences.** Every term below is a Δ (change), so "
+            "the coefficients describe growth rates, not levels. They are not comparable "
+            "with a levels specification."
+        )
+
+    show = tbl.drop(columns=[c for c in ("_raw",) if c in tbl.columns])
+    st.dataframe(
+        show.set_index("Term").style.format({
+            "Coefficient": "{:.4f}", "Std. error": "{:.4f}", "t": "{:.2f}",
+            "p-value": "{:.4f}", "CI 2.5%": "{:.4f}", "CI 97.5%": "{:.4f}",
+        }),
+        width='stretch',
+    )
+    st.caption("Significance: `***` p<0.001 · `**` p<0.01 · `*` p<0.05 · `.` p<0.10")
+
+    sig = significant_terms(tbl)
+    if sig:
+        st.caption(f"Significant at 5% (excluding the intercept): **{', '.join(sig)}**")
+    else:
+        st.caption("No regressor is significant at the 5% level.")
+
+    stats = md.get("fit_stats") or {}
+    if stats:
+        cols = st.columns(min(len(stats), 5))
+        for col, (k, v) in zip(cols, stats.items()):
+            col.metric(k, f"{v:,.0f}" if k in ("Observations", "Residual df") else f"{v:,.2f}")
+        st.caption(
+            "R² is omitted deliberately: statsmodels does not report it for ARDL, and on a "
+            "differenced equation it would sit on the differenced scale — not comparable "
+            "across specifications."
+        )
+
+    raw = md.get("summary_text") or ""
+    if raw:
+        with st.expander("Raw statsmodels output", expanded=False):
+            st.code(raw, language="text")
+
+
+@st.dialog("Model specification", width="large")
+def _spec_dialog(out: ModelOutput) -> None:
+    st.markdown(f"### {out.method} — {series_name}")
+    spec = (out.metadata or {}).get("spec")
+    if spec:
+        st.caption(f"Specification: `{spec}`")
+    _render_spec(out)
+
+
 def _render_single_diagnostics(out: ModelOutput):
     md = out.metadata or {}
     if out.method == NAIVE:
@@ -297,24 +360,23 @@ def _render_single_diagnostics(out: ModelOutput):
                 "is not earning its complexity."
             )
     elif out.method == "OLS":
-        with st.expander("OLS diagnostics", expanded=True):
+        with st.expander("OLS specification & coefficients", expanded=True):
             st.write(f"**Spec:** `{md.get('spec', '')}`")
-            params = md.get("params", {})
-            if params:
-                st.write("**Coefficients**")
-                st.dataframe(
-                    pd.DataFrame({"coef": params}).round(4),
-                    width='stretch',
-                )
+            _render_spec(out)
     elif out.method == "ARDL":
-        with st.expander("ARDL diagnostics", expanded=True):
+        with st.expander("ARDL specification & coefficients", expanded=True):
+            # Banner first: it explains the transform the coefficients live on.
+            _render_diff_banner(md.get("differenced"))
+            st.markdown("**Estimated equation**")
+            _render_spec(out, show_diff_warning=False)
+            st.markdown("---")
+            st.markdown("**Selection & diagnostics**")
             st.write(f"**Stationarity verdict:** `{md.get('verdict', '?')}`")
             st.write(
                 f"ADF p = {md.get('adf_p'):.4f}, "
                 f"KPSS p = {md.get('kpss_p'):.4f}, "
                 f"LS stat = {md.get('ls_stat'):.4f}"
             )
-            _render_diff_banner(md.get("differenced"))
             _render_breakpoints(md.get("breakpoints", []), md.get("ls_breakpoints", []))
             st.write(f"**Chosen ARDL lag (p):** {md.get('chosen_lags')}")
             st.write(f"**Distributed-lag order on log_pce (q):** {md.get('dl_order')}")
@@ -733,6 +795,19 @@ elif mode == "Horse Race":
             f"— OOS RMSE = {oos_winner['OOS RMSE']:.4f}, "
             f"OOS MAE = {oos_winner['OOS MAE']:.4f}{caveat}"
         )
+
+    # Click-to-inspect specifications. A modal keeps this page from growing an
+    # inline coefficient table for every structural model.
+    inspectable = [o for o in outputs
+                   if o.method in CONDITIONAL_METHODS
+                   and isinstance((o.metadata or {}).get("coef_table"), pd.DataFrame)
+                   and not o.metadata["coef_table"].empty]
+    if inspectable:
+        st.markdown("**Inspect a model specification**")
+        cols = st.columns(len(inspectable) + 2)
+        for col, o in zip(cols, inspectable):
+            if col.button(f"🔍 {o.method}", key=f"spec_{o.method}", width='stretch'):
+                _spec_dialog(o)
 
     # Benchmark comparison: who actually beat a random walk with drift?
     bench = table[table["Method"] == NAIVE]

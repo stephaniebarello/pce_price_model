@@ -19,6 +19,7 @@ from .nixtla_forecasters import (
     NixtlaResult,
 )
 from .metrics import in_sample_metrics, out_sample_metrics
+from .model_spec import coef_table, fit_stats, summary_text
 
 NAIVE = "Naive RW+drift"
 
@@ -76,7 +77,13 @@ def run_method(
                 fitted_log=fitted_log,
                 forecast_log=forecast_log,
                 aic=float(model.aic), bic=float(model.bic),
-                metadata={"spec": "AR(2)", "params": model.params.to_dict()},
+                metadata={
+                    "spec": "AR(2)",
+                    "params": model.params.to_dict(),
+                    "coef_table": coef_table(model),
+                    "fit_stats": fit_stats(model),
+                    "summary_text": summary_text(model),
+                },
             )
         res: OLSResult = forecast_ols(train_y_log, train_pce_log, horizon, future_pce_log=future_pce_log)
         return ModelOutput(
@@ -87,6 +94,9 @@ def run_method(
             metadata={
                 "spec": "log y = log y_{t-1} + log y_{t-2} + log pce_t",
                 "params": res.model.params.to_dict(),
+                "coef_table": coef_table(res.model),
+                "fit_stats": fit_stats(res.model),
+                "summary_text": summary_text(res.model),
                 "pce_forecast_log": res.pce_forecast_log,
             },
         )
@@ -115,6 +125,9 @@ def run_method(
                 "bg_passed": res_a.bg_passed,
                 "exog_cols": res_a.exog_cols,
                 "pce_forecast_log": res_a.pce_forecast_log,
+                "coef_table": coef_table(res_a.model, differenced=res_a.differenced),
+                "fit_stats": fit_stats(res_a.model),
+                "summary_text": summary_text(res_a.model),
             },
         )
 
