@@ -865,9 +865,10 @@ elif mode == "Horse Race":
             if beat:
                 st.success(f"✅ Beat the benchmark: {', '.join(beat)}")
             if lost:
-                st.error(
-                    f"❌ Did **not** beat the benchmark: {', '.join(lost)} — "
-                    "on this series their extra complexity buys nothing."
+                st.warning(
+                    f"➖ Below the benchmark: {', '.join(lost)}. These ran fine — they "
+                    "simply did not beat a random walk on this series, so their extra "
+                    "complexity bought nothing here."
                 )
             if not beat:
                 st.warning(
@@ -930,7 +931,10 @@ elif mode == "Horse Race":
             if beat:
                 st.success(f"✅ Beat the benchmark over {n_org} origins: {', '.join(beat)}")
             if lost:
-                st.error(f"❌ Did **not** beat the benchmark: {', '.join(lost)}")
+                st.warning(
+                    f"➖ Below the benchmark: {', '.join(lost)}. These ran fine — they "
+                    "simply did not beat a random walk across these origins."
+                )
             if not beat:
                 st.warning(
                     "No method beat a random walk with drift across the full history. "
@@ -1057,9 +1061,9 @@ else:
         if clear:
             st.success(f"✅ Beat a random walk on most series: {', '.join(clear)}")
         if weak:
-            st.error(
-                f"❌ Lose to a random walk on most series: {', '.join(weak)} — "
-                "these are not earning their complexity."
+            st.warning(
+                f"➖ Below a random walk on most series: {', '.join(weak)}. These ran "
+                "fine — they are simply not earning their complexity."
             )
 
     st.markdown("---")
