@@ -180,6 +180,14 @@ with st.sidebar:
             "Include LightGBM (slower)", value=False,
             help="LightGBM refits for every series, and for every origin on the rolling basis.",
         )
+        if sum_basis == BASIS_ROLLING and sum_n > 25:
+            st.caption(
+                f"⏳ Rolling over {sum_n} series is ~{max(1, round(sum_n * 0.2))}–"
+                f"{max(1, round(sum_n * 0.3))} min on Cloud. Results are cached per "
+                "series, so if it restarts it resumes rather than starting over — "
+                "just click **Run** again and it will finish quickly. Leave the tab "
+                "open while it works."
+            )
     st.markdown("---")
     st.caption(
         f"**Fixed split:** train ≤ {TRAIN_END_YEAR} · test {TRAIN_END_YEAR + 1}–{TRAIN_END_YEAR + TEST_HORIZON} (h={TEST_HORIZON})."
@@ -661,29 +669,55 @@ def _compute_race() -> dict:
     return payload
 
 
+@st.cache_data(show_spinner=False)
+def _cached_series_eval(series_name: str, basis: str, min_train: int, include_slow: bool):
+    """Evaluate ONE series and cache the result.
+
+    The rolling summary over all 78 series is ~14,500 model fits and can run for
+    15-20 minutes on Streamlit Cloud — long enough that the browser websocket
+    drops and the script reruns from the top. Caching per series makes that
+    restart cheap: every finished series is a cache hit, so the rerun races
+    through completed work and resumes where it left off, and eventually
+    finishes. It also makes re-viewing the same configuration instant.
+    """
+    methods = default_methods(include_slow=include_slow)
+    pce_log = get_pce().set_index("ds")["y_log"]
+    per, raw = evaluate_series_set(
+        series_names=[series_name],
+        pce_log=pce_log,
+        methods=methods,
+        basis=basis,
+        train_end_year=TRAIN_END_YEAR,
+        horizon=TEST_HORIZON,
+        min_train=min_train,
+    )
+    return per, raw
+
+
 def _compute_summary() -> dict:
-    """Score every method on every series and aggregate."""
+    """Score every method on every series and aggregate.
+
+    Loops one series at a time through the cache above so an interrupted run
+    resumes instead of starting over.
+    """
     payload: dict = {"per": None, "raw": None, "methods": [], "error": None}
     methods = default_methods(include_slow=sum_slow)
     payload["methods"] = methods
     names = available_series()[:sum_n]
     bar = st.progress(0.0, text="Scoring series...")
 
-    def _tick(frac: float, label: str) -> None:
-        bar.progress(min(frac, 1.0), text=f"Scoring — {label[:44]}")
-
+    per_parts, raw_parts = [], []
     try:
-        per, raw = evaluate_series_set(
-            series_names=names,
-            pce_log=full_pce_log,
-            methods=methods,
-            basis=sum_basis,
-            train_end_year=TRAIN_END_YEAR,
-            horizon=TEST_HORIZON,
-            min_train=roll_min_train,
-            progress_cb=_tick,
-        )
-        payload["per"], payload["raw"] = per, raw
+        for i, name in enumerate(names):
+            per1, raw1 = _cached_series_eval(name, sum_basis, roll_min_train, sum_slow)
+            if per1 is not None and not per1.empty:
+                per_parts.append(per1)
+            if raw1 is not None and not raw1.empty:
+                raw_parts.append(raw1)
+            bar.progress((i + 1) / len(names), text=f"Scoring — {name[:44]}")
+        payload["per"] = pd.concat(per_parts) if per_parts else pd.DataFrame()
+        payload["raw"] = (pd.concat(raw_parts, ignore_index=True)
+                          if raw_parts else pd.DataFrame())
     except Exception as e:
         payload["error"] = str(e)
     finally:
